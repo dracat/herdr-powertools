@@ -12,7 +12,7 @@ const dashboard = "agent-usage.limits";
 test("the widget applies switches on redraw and ignores a poll for the old selection", async () => {
   const { cx, settle } = events();
   const now = Date.now(), week = { at: now, pct: 0, resets: now + WEEK_MS };
-  const state = { [dashboard]: { at: now, claude: week, codex: { week }, copilot: { ...week, start: now - WEEK_MS }, agy: week, grok: { at: now, cost: 1.5, tok: 100 } } };
+  const state = { [dashboard]: { at: now, claude: week, codex: { week }, copilot: { ...week, start: now - WEEK_MS }, agy: week, grok: week } };
   const shared = key => state[key];
   const mod = view(source("glance.js"), { shared, checking: () => true, AGENTS, agentsOn, widgetRows,
     theme: () => ({}), layout: () => null });

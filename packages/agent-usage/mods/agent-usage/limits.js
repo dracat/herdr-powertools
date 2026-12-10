@@ -251,7 +251,7 @@ export function short(b, now) {
 // One forecast per agent in sidebar order. Each speaks for that agent's most urgent window.
 // copilot: { pct, resets, start, at } of its month, or null. Claude's and Copilot's readings are
 // dimmed, and said "as of" their time, after 6 hours (Codex's comes with its own use).
-export function widgetRows(claude, codex, now, copilot = null, agy = null) {
+export function widgetRows(claude, codex, now, copilot = null, agy = null, grok = null) {
   const old = (x) => x?.at != null && now - x.at > 6 * HOUR_MS;
   const blocks = [];
   const expired = new Map();
@@ -277,6 +277,8 @@ export function widgetRows(claude, codex, now, copilot = null, agy = null) {
   }
   add("agy", "Agy", agy, WEEK_MS);
   add("agy", "Agy 5h", agy?.fiveHour, 5 * HOUR_MS);
+  const grokWeek = grok?.week ?? grok;
+  if (grokWeek) add("grok", "Grok", grokWeek, WEEK_MS);
   const ranked = blocks.sort((a, b) => b.rank - a.rank || b.priority - a.priority);
   const rows = [];
   for (const { id: agent, name } of AGENTS) {
@@ -287,8 +289,8 @@ export function widgetRows(claude, codex, now, copilot = null, agy = null) {
       continue;
     }
     const { label, weekly, b } = worst;
-    const reading = agent === "claude" ? claude : agent === "copilot" ? quota : agent === "agy" ? agy : codex?.week;
-    const stale = agent !== "codex" && old(reading);
+    const reading = agent === "claude" ? claude : agent === "copilot" ? quota : agent === "agy" ? agy : agent === "grok" ? grokWeek : codex?.week;
+    const stale = agent !== "codex" && agent !== "grok" && old(reading);
     const bu = weekly && !stale ? burn(reading, reading.at ?? now, now) : null;
     const pct = Math.round(b.pct);
     const words = stale ? `${b.level === "out" ? "dry" : pct + "% used"} as of ${WEEKDAYS[new Date(reading.at).getDay()]} ${clock(reading.at)}` : short(b, now);
@@ -298,18 +300,16 @@ export function widgetRows(claude, codex, now, copilot = null, agy = null) {
   return rows;
 }
 
-// Hover previews any row. The default forecast only considers rows with quota left; spend-only
-// rows (Grok) never displace a quota forecast or count toward "both/all will last".
+// Hover previews any row. The default forecast only considers rows with quota left.
 export function widgetForecast(rows, hoveredAgent) {
   const hovered = rows.find((r) => r.agent === hoveredAgent);
   if (hovered) return hovered;
-  const limited = rows.filter((r) => !r.spend);
-  if (limited.length >= 2 && limited.every((r) => !r.old && r.level === "ok" && !r.rate)) {
-    return { agent: null, level: "ok", words: limited.length === 2 ? "both will last" : "all will last" };
+  if (rows.length >= 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
+    return { agent: null, level: "ok", words: rows.length === 2 ? "both will last" : "all will last" };
   }
-  const remaining = rows.filter((r) => !r.reset && r.level !== "out" && !r.spend);
+  const remaining = rows.filter((r) => !r.reset && r.level !== "out");
   return remaining.sort((a, b) => Number(a.old) - Number(b.old) || a.order - b.order)[0]
-    ?? rows.find((r) => r.reset) ?? rows.find((r) => r.spend) ?? null;
+    ?? rows.find((r) => r.reset) ?? null;
 }
 
 // Theme color of a level.

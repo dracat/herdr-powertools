@@ -32,7 +32,7 @@
 // limit is a month's (`copilot.month`), drawn by weekView with a day a slot.
 //
 // Grok (agent "grok") is also its own agent: its rows carry tokens and cost from `grok usage` and
-// have no plan limit here.
+// its weekly limit comes from `~/.grok/logs/unified.jsonl`.
 //
 // Every part of a v2 or v3 document (top, recent, limits.*.weeks, took.docker) is optional: an
 // older document leaves that part out. The results are plain data, small enough to keep as the
@@ -178,7 +178,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
   const top = [];
   const recent = new Map();
   const docker = {};
-  let claude = null, codex = null, copilot = null, agy = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
+  let claude = null, codex = null, copilot = null, agy = null, grok = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
   // Every model each agent ran, with its tokens and what the collectors judged it (any machine
   // judging it other): for Power Tools Settings.
   const models = new Map();
@@ -218,11 +218,12 @@ export function prepare(docs, now, rules = {}, prices = {}) {
     if (machine === null) { older = doc.older ?? null; tz = doc.tz ?? null; }
     if (doc.took?.volumesBlocked) blocked = true;
     if (typeof doc.took?.docker === "string") docker[machine ?? ""] = doc.took.docker;
-    const lc = doc.limits?.claude, lx = doc.limits?.codex, lp = doc.limits?.copilot, la = doc.limits?.agy;
+    const lc = doc.limits?.claude, lx = doc.limits?.codex, lp = doc.limits?.copilot, la = doc.limits?.agy, lg = doc.limits?.grok;
     if (lc && (!claude || lc.at > claude.at)) claude = lc;
     if (lx && (!codex || lx.at > codex.at)) codex = lx;
     if (lp && (!copilot || lp.at > copilot.at)) copilot = lp;
     if (la && (!agy || la.at > agy.at)) agy = la;
+    if (lg && (!grok || lg.at > grok.at)) grok = lg;
     for (const r of doc.rows) {
       const p = project(machine, r.project ?? "");
       const dm = day(r.d);
@@ -341,7 +342,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
   top.sort((a, b) => b.tok - a.tok);
   // blocked: OrbStack's volumes did not answer on some machine (collector v1).
   return {
-    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, ...(copilot ? { copilot } : {}), ...(agy ? { agy } : {}), ...(credits ? { credits: true } : {}), older, firstClaude, firstDay, tz, blocked,
+    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, ...(copilot ? { copilot } : {}), ...(agy ? { agy } : {}), ...(grok ? { grok } : {}), ...(credits ? { credits: true } : {}), older, firstClaude, firstDay, tz, blocked,
     top, docker, hasRecent: docs.some(({ doc }) => Array.isArray(doc?.recent)),
     models: [...models.values()].sort((a, b) => (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : b.T - a.T || (a.model < b.model ? -1 : 1))),
     recent: [...recent.values()].sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
@@ -412,7 +413,7 @@ function rank(rows, w) {
 // billed by tokens).
 export function weekView(data, now, agent = "claude") {
   const month = agent === "copilot";
-  const lim = month ? data.copilot : agent === "codex" ? data.codex : agent === "agy" ? data.agy : data.claude;
+  const lim = month ? data.copilot : agent === "codex" ? data.codex : agent === "agy" ? data.agy : agent === "grok" ? data.grok : data.claude;
   const week = month ? lim?.month : lim?.week;
   const SLOT = month ? DAY_MS : HOUR_MS;
   const len = month ? (week?.resets && week?.start && week.start < week.resets ? week.resets - week.start : 30 * DAY_MS) : WEEK_MS;

@@ -25,7 +25,7 @@ export const AGENTS = [
   { id: "agy", name: "Agy", long: "Antigravity CLI", icon: "icons/antigravity.svg", files: "~/.gemini/antigravity-cli/brain",
     limit: "weekly and 5-hour quotas from agy usage --json", window: "week", cost: "none" },
   { id: "grok", name: "Grok", long: "Grok CLI", icon: "icons/grok.svg", tint: true, files: "~/.grok/sessions",
-    limit: "today's spend from grok usage (no plan percentage)", window: "day", cost: "usd" },
+    limit: "weekly credit usage from ~/.grok/logs/unified.jsonl", window: "week", cost: "usd" },
 ];
 
 export const AGENT_IDS = AGENTS.map((a) => a.id);
