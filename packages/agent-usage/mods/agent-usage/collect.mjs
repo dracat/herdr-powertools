@@ -1,5 +1,5 @@
-// collect.mjs: token usage of Claude Code, Codex and GitHub Copilot CLI on this machine, as one
-// JSON document.
+// collect.mjs: token usage of Claude Code, Codex, GitHub Copilot CLI and Antigravity CLI on this
+// machine, as one JSON document.
 //
 //   node collect.mjs [flags]
 //   node --input-type=module -e "$(cat collect.mjs)" -- [flags]
@@ -11,12 +11,13 @@
 //   --no-rg         don't use ripgrep even when it is on PATH
 //   --now <ms>      the time to count days from (tests)
 //   --no-devcontainers  skip Docker and show only host usage, without removing container history
-//   --no-claude, --no-codex, --no-copilot  don't read that agent's files, and leave its history,
-//                   limits and models out of the answer (kept on disk)
+//   --no-claude, --no-codex, --no-copilot, --no-agy  don't read that agent's files, and leave its
+//                   history, limits and models out of the answer (kept on disk)
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
 //   --limits        only Claude's limits (the statusline's file and limits.json) and Copilot's
 //                   (its user cache): the sidebar widget's poll, which must cost no more than that
+//   --agy-limits    only Agy's limits (`agy usage --json` and limits.json): the sidebar's 5-min poll
 //
 // Environment:
 //   COPILOT_HOME        where Copilot CLI keeps its files (default <home>/.copilot), when --home
@@ -29,6 +30,7 @@
 //                       program and the rest its first arguments: ["node","/tmp/fake-docker.js"].
 //                       For the tests, whose stand-in for docker is a script: Windows starts no
 //                       script by its name. Unset or empty: `docker`, from PATH.
+//   HERDR_USAGE_AGY     the command run in place of `agy`, as a JSON array of strings (for tests).
 //
 // Node >= 18, no dependencies. Prints one JSON document on stdout; errors go to
 // stderr with exit code 1. Missing sources are empty parts, never errors.
@@ -170,11 +172,12 @@ const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type"
 const COPILOT_NEEDLES = ['"type":"assistant.message"', '"type":"session.model_change"', '"type":"session.shutdown"', '"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
 const NEEDLES = { claude: CLAUDE_NEEDLES, codex: CODEX_NEEDLES, copilot: COPILOT_NEEDLES };
 const AGENTS = Object.keys(NEEDLES);
+const ALL_AGENTS = [...AGENTS, 'agy'];
 
 // ---------------------------------------------------------------- arguments
 
 function parseArgs(argv) {
-  const o = { home: null, state: undefined, rg: true, now: null, pretty: false, help: false, limits: false, devcontainers: true, dockerTimeout: 3000, off: [] };
+  const o = { home: null, state: undefined, rg: true, now: null, pretty: false, help: false, limits: false, agyLimits: false, devcontainers: true, dockerTimeout: 3000, off: [] };
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i];
     let inline = null;
@@ -191,10 +194,11 @@ function parseArgs(argv) {
     else if (a === '--no-rg') o.rg = false;
     else if (a === '--now') { o.now = Number(val()); if (!Number.isFinite(o.now)) throw new Error('--now needs a number of ms'); }
     else if (a === '--no-devcontainers') o.devcontainers = false;
-    else if (/^--no-/.test(a) && AGENTS.includes(a.slice(5))) { if (!o.off.includes(a.slice(5))) o.off.push(a.slice(5)); }
+    else if (/^--no-/.test(a) && ALL_AGENTS.includes(a.slice(5))) { if (!o.off.includes(a.slice(5))) o.off.push(a.slice(5)); }
     else if (a === '--docker-timeout') { o.dockerTimeout = Number(val()); if (!Number.isFinite(o.dockerTimeout) || o.dockerTimeout <= 0) throw new Error('--docker-timeout needs a number of ms'); }
     else if (a === '--pretty') o.pretty = true;
     else if (a === '--limits') o.limits = true;
+    else if (a === '--agy-limits') o.agyLimits = true;
     else if (a === '--help' || a === '-h') o.help = true;
     else throw new Error(`unknown flag ${argv[i]}`);
   }
@@ -2009,7 +2013,35 @@ function claudeWeek(l, limits) {
   return { key, changed };
 }
 
-const limitsState = (l) => ({ v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {} });
+function agyWeek(l, limits, now) {
+  if (!l.agyWeeks || typeof l.agyWeeks !== 'object') l.agyWeeks = {};
+  if (!l.agySamples || typeof l.agySamples !== 'object') l.agySamples = {};
+  const weeks = l.agyWeeks, samplesMap = l.agySamples;
+  let key = null, changed = false;
+  if (limits.week && limits.week.resets !== null && typeof limits.week.pct === 'number') {
+    key = Object.keys(weeks).find((x) => Math.abs(Number(x) - limits.week.resets) <= CODEX_JITTER_MS) ?? String(limits.week.resets);
+    const oldTrail = pairs(weeks[key]);
+    const oldSamples = pairs(samplesMap[key]).filter(([ts]) => ts >= now - CODEX_SAMPLE_MS && ts <= now);
+    const merged = codexTrail([...oldTrail, ...oldSamples, [limits.at ?? now, limits.week.pct]], now);
+    if (JSON.stringify(merged.trail) !== JSON.stringify(weeks[key])) { weeks[key] = merged.trail; changed = true; }
+    if (JSON.stringify(merged.samples) !== JSON.stringify(samplesMap[key])) { samplesMap[key] = merged.samples; changed = true; }
+    Object.assign(limits.week, { pct: merged.pct ?? limits.week.pct, trail: merged.trail, restarts: merged.restarts, samples: merged.samples });
+  }
+  const keys = Object.keys(weeks).sort((a, b) => Number(a) - Number(b));
+  while (keys.length > TRAIL_WEEKS) { delete weeks[keys.shift()]; changed = true; }
+  for (const k of Object.keys(samplesMap)) if (!(k in weeks)) { delete samplesMap[k]; changed = true; }
+  limits.weeks = earlierWeeks(weeks, key);
+  return { key, changed };
+}
+
+const limitsState = (l) => ({
+  v: STATE_V,
+  claudeWeeks: l.claudeWeeks ?? {},
+  claudeChecks: l.claudeChecks ?? {},
+  codexWeeks: l.codexWeeks ?? {},
+  ...(l.agyWeeks && Object.keys(l.agyWeeks).length ? { agyWeeks: l.agyWeeks } : {}),
+  ...(l.agySamples && Object.keys(l.agySamples).length ? { agySamples: l.agySamples } : {}),
+});
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
@@ -2095,7 +2127,7 @@ function remapHistory(h, res) {
 const bigger = (a, b) => a.n > b.n || (a.n === b.n && a.in + a.out + a.cr + a.cw > b.in + b.out + b.cr + b.cw);
 
 // Merges settled days into history and returns rows and sessions to show.
-function history(stateDir, res, limits, codex, now, copilot = null) {
+function history(stateDir, res, limits, codex, now, copilot = null, agyLim = null) {
   const settled = dayShift(res.today, -SETTLED_DAYS);
   const daily = new Map();
   for (const r of res.rows) {
@@ -2159,8 +2191,14 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
       key = r.key;
       if (r.changed) lchanged = true;
     }
+    let akey = null;
+    if (agyLim) {
+      const r = agyWeek(l, agyLim, now);
+      akey = r.key;
+      if (r.changed) lchanged = true;
+    }
     l.codexWeeks = xweeks;
-    if (lchanged || ((key !== null || xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+    if (lchanged || ((key !== null || xkey !== null || akey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
 
     // Copilot: each month's trail, by its reset, in copilot.json.
     // Read whenever Copilot is on: a month with no finite reading (an unlimited plan) still shows
@@ -2195,6 +2233,278 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
   return { rows: rowsOut, sessions: sessOut };
 }
 
+// ---------------------------------------------------------------- Agy (Antigravity CLI)
+
+const AGY_USAGE_MS = 12000;
+const AGY_NEEDLES = [Buffer.from('"PLANNER_RESPONSE"')];
+
+function agyCommand(home, customHome) {
+  const v = process.env.HERDR_USAGE_AGY;
+  if (v) {
+    let a;
+    try { a = JSON.parse(v); } catch {}
+    if (Array.isArray(a) && a.length && a.every((x) => typeof x === 'string' && x)) return a;
+    return null;
+  }
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  for (const dir of [path.join(home, '.local', 'bin'), path.join(home, '.gemini', 'antigravity-cli', 'bin')]) {
+    for (const ext of exts) { const p = path.join(dir, 'agy' + ext); if (exists(p)) return [p]; }
+  }
+  if (!customHome && isDir(path.join(home, '.gemini', 'antigravity-cli'))) return ['agy'];
+  return null;
+}
+
+function agyUsage(cmd) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn(cmd[0], [...cmd.slice(1), 'usage', '--json'], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch { resolve(null); return; }
+    const chunks = [];
+    let n = 0;
+    const killer = setTimeout(() => { try { child.kill(); } catch {} resolve(null); }, AGY_USAGE_MS);
+    child.stdout.on('data', (b) => { n += b.length; if (n < 4 << 20) chunks.push(b); });
+    child.on('error', () => { clearTimeout(killer); resolve(null); });
+    child.on('close', (code) => {
+      clearTimeout(killer);
+      if (code !== 0) { resolve(null); return; }
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      try { resolve(JSON.parse(text)); }
+      catch {
+        const lines = text.split('\n');
+        for (let i = lines.length - 1; i >= 0; i--) {
+          try { const o = JSON.parse(lines[i]); if (o && typeof o === 'object') { resolve(o); return; } } catch {}
+        }
+        resolve(null);
+      }
+    });
+  });
+}
+
+function parseAgyLimits(doc, now) {
+  const groups = doc?.command?.data && Array.isArray(doc.command.data.groups) ? doc.command.data.groups : null;
+  if (!groups) return null;
+  let bestWeek = null, bestFive = null;
+  for (const g of groups) {
+    for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+      if (!b || typeof b.remaining_fraction !== 'number' || !Number.isFinite(b.remaining_fraction)) continue;
+      const resets = b.reset_time ? Date.parse(b.reset_time) : NaN;
+      if (!Number.isFinite(resets)) continue;
+      const pct = Math.round(Math.max(0, Math.min(1, 1 - b.remaining_fraction)) * 10000) / 100;
+      if (b.window === 'weekly') { if (!bestWeek || pct > bestWeek.pct) bestWeek = { pct, resets }; }
+      else if (b.window === '5h') { if (!bestFive || pct > bestFive.pct) bestFive = { pct, resets }; }
+    }
+  }
+  if (!bestWeek && !bestFive) return null;
+  return {
+    at: now,
+    fiveHour: bestFive ? { pct: bestFive.pct, resets: bestFive.resets } : null,
+    week: bestWeek ? { pct: bestWeek.pct, resets: bestWeek.resets, samples: [], trail: [], restarts: [] } : null,
+    weeks: [],
+  };
+}
+
+async function agyLimits(home, now, customHome) {
+  const cmd = agyCommand(home, customHome);
+  if (!cmd) return null;
+  return parseAgyLimits(await agyUsage(cmd), now);
+}
+
+function agyUriToPath(uri) {
+  if (typeof uri !== 'string' || !uri) return null;
+  if (uri.startsWith('file://')) {
+    try { return decodeURIComponent(new URL(uri).pathname).replace(/^\/([A-Za-z]:\/)/, '$1'); }
+    catch { return uri.slice(7); }
+  }
+  return uri;
+}
+
+async function readAgyMeta(agyDir) {
+  const meta = new Map();
+  const dbPath = path.join(agyDir, 'conversation_summaries.db');
+  const parseRow = (r, parents) => {
+    if (!r || !r.conversation_id) return;
+    let project = null;
+    if (typeof r.workspace_uris === 'string' && r.workspace_uris) {
+      try {
+        const uris = JSON.parse(r.workspace_uris);
+        if (Array.isArray(uris)) for (const u of uris) { const p = agyUriToPath(u); if (p) { project = p; break; } }
+      } catch {}
+    }
+    const title = typeof r.title === 'string' && r.title.trim() ? r.title.trim().slice(0, 200) : null;
+    const sub = Boolean(r.parent_conversation_id) || Number(r.nesting_depth) > 0 || (parents ? parents.has(r.conversation_id) : false);
+    meta.set(r.conversation_id, { project, title, sub });
+  };
+  if (exists(dbPath)) {
+    let loaded = false;
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare('SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries').all();
+        const parents = new Set();
+        try { for (const p of db.prepare('SELECT conversation_id FROM conversation_parents').all()) if (p?.conversation_id) parents.add(p.conversation_id); } catch {}
+        for (const r of rows) parseRow(r, parents);
+        loaded = true;
+      } finally { db.close(); }
+    } catch {}
+    if (!loaded) {
+      try {
+        const r = spawnSync('sqlite3', ['-json', '-readonly', dbPath, 'SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries;'], { encoding: 'utf8', timeout: 5000, maxBuffer: 16 << 20 });
+        if (r.status === 0 && r.stdout) for (const row of JSON.parse(r.stdout)) parseRow(row, null);
+      } catch {}
+    }
+  }
+  const histPath = path.join(agyDir, 'history.jsonl');
+  if (exists(histPath)) {
+    try {
+      for (const line of fs.readFileSync(histPath, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        let o;
+        try { o = JSON.parse(line); } catch { continue; }
+        if (!o || typeof o.conversationId !== 'string' || !o.conversationId) continue;
+        const cur = meta.get(o.conversationId);
+        if (cur?.project) continue;
+        if (typeof o.workspace === 'string' && o.workspace) {
+          meta.set(o.conversationId, { project: o.workspace, title: cur ? cur.title : null, sub: cur ? cur.sub : false });
+        }
+      }
+    } catch {}
+  }
+  return meta;
+}
+
+async function collectAgy(home, now) {
+  const empty = { rows: [], sessions: [], top: [], recent: [], punch: [], punchDays: 0, files: 0, bytes: 0 };
+  const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+  const brainDir = path.join(agyDir, 'brain');
+  if (!isDir(brainDir)) return empty;
+  let dirs;
+  try { dirs = fs.readdirSync(brainDir, { withFileTypes: true }); } catch { return empty; }
+  const transcripts = [];
+  let bytes = 0;
+  for (const ent of dirs) {
+    if (!ent.isDirectory()) continue;
+    const f = path.join(brainDir, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
+    let st;
+    try { st = fs.statSync(f); } catch { continue; }
+    if (!st.isFile()) continue;
+    bytes += st.size;
+    transcripts.push({ id: ent.name, file: f });
+  }
+  if (!transcripts.length) return empty;
+  transcripts.sort((a, b) => (a.id < b.id ? -1 : 1));
+  const meta = await readAgyMeta(agyDir);
+  const wt = herdrWorktrees(home);
+  const raws = [];
+  for (const t of transcripts) { const m = meta.get(t.id); if (m?.project) raws.push({ path: m.project, where: 'host' }); }
+  const mapProject = projectMapper(raws, wt);
+  const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+  const today = localParts(now).d;
+  const hourlyFrom = dayShift(today, -(HOURLY_DAYS - 1));
+  const punchFrom = dayShift(today, -PUNCH_DAYS);
+  const topFrom = now - TOP_DAYS * 86400000;
+  const rows = new Map(), sessIds = new Map(), recent = new Map(), punch = new Map(), tops = [];
+  let firstDay = null;
+
+  for (const tr of transcripts) {
+    const m = meta.get(tr.id) || { project: null, title: null, sub: false };
+    const project = m.project ? mapProject(m.project) : '/';
+    const steps = new Map();
+    let seq = 0;
+    scanFile(tr.file, AGY_NEEDLES, (line) => {
+      let o;
+      try { o = JSON.parse(line); } catch { return; }
+      if (!o || o.type !== 'PLANNER_RESPONSE') return;
+      if (typeof o.input_tokens !== 'number' && typeof o.output_tokens !== 'number' && typeof o.cache_read_tokens !== 'number') return;
+      const ts = Date.parse(o.created_at);
+      if (!Number.isFinite(ts)) return;
+      const k = typeof o.step_index === 'number' ? o.step_index : `_${seq++}`;
+      steps.set(k, {
+        ts, model: typeof o.model === 'string' && o.model ? o.model : 'unknown',
+        in: num(o.input_tokens), out: num(o.output_tokens) + num(o.thinking_tokens),
+        cr: num(o.cache_read_tokens), cw: num(o.cache_creation_tokens),
+      });
+    });
+    if (!steps.size) continue;
+    let first = Infinity, last = -Infinity, tokTotal = 0, replies = 0;
+    const use = new Map();
+    for (const s of steps.values()) {
+      const tok = tokSum(s);
+      const { d, h, dow } = localParts(s.ts);
+      if (s.ts > now - RECENT_MS && s.ts <= now + RECENT_SHORT_MS) {
+        const rk = JSON.stringify([project, s.model]);
+        let x = recent.get(rk);
+        if (!x) x = recent.set(rk, { agent: 'agy', where: 'host', box: null, project, model: s.model, cost15: 0, cost60: 0, n15: 0, n60: 0, tok60: 0, last: 0 }).get(rk);
+        x.n60 += 1; x.tok60 += tok;
+        if (s.ts > now - RECENT_SHORT_MS) x.n15 += 1;
+        if (s.ts > x.last) x.last = s.ts;
+      }
+      if (firstDay === null || d < firstDay) firstDay = d;
+      if (d >= punchFrom && d <= today) {
+        const pk = dow * 24 + h;
+        let p = punch.get(pk);
+        if (!p) { p = { dow, h, cost: 0, n: 0 }; punch.set(pk, p); }
+        p.n += 1;
+      }
+      const r = { d, h: d >= hourlyFrom ? h : null, agent: 'agy', where: 'host', box: null, project, model: s.model, sub: !!m.sub };
+      const k = rowKey(r, true);
+      let row = rows.get(k);
+      if (!row) { row = { ...r, n: 0, in: 0, out: 0, cr: 0, cw: 0, cost: null }; rows.set(k, row); }
+      row.n += 1; row.in += s.in; row.out += s.out; row.cr += s.cr; row.cw += s.cw;
+      const sk = sessKey(r);
+      let sr = sessIds.get(sk);
+      if (!sr) { sr = { d, agent: 'agy', where: 'host', box: null, project, ids: new Set() }; sessIds.set(sk, sr); }
+      sr.ids.add(tr.id);
+      replies += 1; tokTotal += tok;
+      if (s.ts < first) first = s.ts;
+      if (s.ts > last) last = s.ts;
+      used(use, s, null);
+    }
+    if (last >= topFrom && last <= now + 60000) {
+      let model = null, most = -1;
+      for (const [mk, u] of [...use].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (u[0] > most) { most = u[0]; model = mk; }
+      tops.push({
+        agent: 'agy', sessionId: tr.id, project, where: 'host', box: null, title: m.title,
+        first, last, n: replies, tok: tokTotal, cost: null, est: false, model, sub: m.sub ? 1 : 0, models: useOut(use),
+      });
+    }
+  }
+  let punchDays = 0;
+  if (firstDay !== null) for (let d = firstDay < punchFrom ? punchFrom : firstDay; d <= today; d = dayShift(d, 1)) punchDays++;
+  return {
+    rows: [...rows.values()],
+    sessions: [...sessIds.values()].map(({ ids, ...r }) => ({ ...r, n: ids.size })),
+    top: tops,
+    recent: [...recent.values()].filter((x) => x.n60 > 0),
+    punch: [...punch.values()].filter((p) => p.n > 0),
+    punchDays,
+    files: transcripts.length,
+    bytes,
+  };
+}
+
+function mergeExtra(res, extra) {
+  if (!extra || !extra.files) return res;
+  const punch = new Map(res.punch.map((p) => [p.dow * 24 + p.h, { ...p }]));
+  for (const p of extra.punch) {
+    const k = p.dow * 24 + p.h;
+    const o = punch.get(k);
+    if (!o) punch.set(k, { ...p });
+    else { o.n += p.n; o.cost = round6(o.cost + p.cost); }
+  }
+  const recent = [...res.recent, ...extra.recent].sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.project < b.project ? -1 : a.project > b.project ? 1 : a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+  const top = [...res.top, ...extra.top].sort((a, b) => b.tok - a.tok || (a.sessionId < b.sessionId ? -1 : 1)).slice(0, TOP_MOST);
+  return {
+    ...res,
+    rows: res.rows.concat(extra.rows),
+    sessions: res.sessions.concat(extra.sessions),
+    top,
+    recent,
+    punch: [...punch.values()].sort((a, b) => a.dow - b.dow || a.h - b.h),
+    punchDays: Math.max(res.punchDays, extra.punchDays),
+  };
+}
+
 // ---------------------------------------------------------------- main
 
 function cmp(a, b) {
@@ -2204,13 +2514,14 @@ function cmp(a, b) {
   return 0;
 }
 
-const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--docker-timeout <ms>] [--pretty] [--limits]\n`;
+const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-agy] [--docker-timeout <ms>] [--pretty] [--limits] [--agy-limits]\n`;
 
 async function main(argv) {
   const t0 = Date.now();
   const opt = parseArgs(argv);
   if (opt.help) { process.stdout.write(HELP); return; }
   const home = opt.home ? path.resolve(opt.home) : os.homedir();
+  const customHome = opt.home !== null;
   const now = opt.now ?? Date.now();
   const stateDir = opt.state === null ? null : opt.state ? path.resolve(opt.state) : path.join(home, '.local', 'state', 'herdr-usage');
 
@@ -2238,6 +2549,27 @@ async function main(argv) {
     return;
   }
 
+  if (opt.agyLimits) {
+    const agyLim = on('agy') ? await agyLimits(home, now, customHome) : null;
+    if (agyLim && stateDir) {
+      try {
+        fs.mkdirSync(stateDir, { recursive: true });
+        withLock(stateDir, () => {
+          const lfile = path.join(stateDir, 'limits.json');
+          const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {} }));
+          const { key, changed } = agyWeek(l, agyLim, now);
+          if (changed || (key !== null && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+        });
+      } catch (e) {
+        process.stderr.write(`collect: limits not kept: ${e.message}\n`);
+      }
+    }
+    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { agy: agyLim } }, null, opt.pretty ? 1 : 0) + '\n');
+    return;
+  }
+
+  const agyP = on('agy') ? collectAgy(home, now) : Promise.resolve({ rows: [], sessions: [], top: [], recent: [], punch: [], punchDays: 0, files: 0, bytes: 0 });
+  const agyLimP = on('agy') ? agyLimits(home, now, customHome) : Promise.resolve(null);
   const sources = findSources(home, !opt.home && process.env.COPILOT_HOME ? path.resolve(process.env.COPILOT_HOME) : path.join(home, '.copilot'), opt.off);
   const col = new Collector();
   const useRg = opt.rg && hasRg();
@@ -2275,8 +2607,9 @@ async function main(argv) {
     }
   }
 
-  const res = finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
-    on('copilot') ? readCopilotCache(copilotCacheFile(home, !opt.home)) : []);
+  const [agy, agyLim] = await Promise.all([agyP, agyLimP]);
+  const res = mergeExtra(finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
+    on('copilot') ? readCopilotCache(copilotCacheFile(home, !opt.home)) : []), agy);
   const limits = on('claude') ? claudeLimits(home) : null;
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
@@ -2288,7 +2621,7 @@ async function main(argv) {
   let sessions = res.sessions;
   let seen = res.seen;
   if (stateDir) {
-    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now, copilot)); } catch (e) {
+    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now, copilot, agyLim)); } catch (e) {
       process.stderr.write(`collect: history not kept: ${e.message}\n`);
     }
     if (copilot && copilot.at === null && !copilot.months.length) copilot = null;
@@ -2327,19 +2660,20 @@ async function main(argv) {
     took: {
       ms: Date.now() - t0,
       via: useRg ? 'rg' : 'node',
-      files: sources.reduce((a, s) => a + s.files.length, 0),
-      bytes: sources.reduce((a, s) => a + s.bytes, 0),
+      files: sources.reduce((a, s) => a + s.files.length, 0) + agy.files,
+      bytes: sources.reduce((a, s) => a + s.bytes, 0) + agy.bytes,
       lines: col.lines,
       bad: col.bad,
       sources: [
         ...sources.filter((s) => s.files.length).map((s) => ({ agent: s.agent, where: s.where, box: s.box, files: s.files.length, bytes: s.bytes, ...(s.via ? { via: s.via } : {}) })),
+        ...(agy.files ? [{ agent: 'agy', where: 'host', box: null, files: agy.files, bytes: agy.bytes, via: 'brain' }] : []),
         ...(dk?.entries ?? []),
       ],
       // "ok", "absent" (no docker on PATH), "timeout", or the first line of docker's error
       ...(dk ? { docker: dk.status, dockerMs: dk.ms } : {}),
       ...(res.evals ? { evals: res.evals } : {}),
     },
-    limits: { claude: limits, codex, ...(copilot ? { copilot } : {}) },
+    limits: { claude: limits, codex, ...(copilot ? { copilot } : {}), ...(agyLim ? { agy: agyLim } : {}) },
     rows,
     sessions,
     older,

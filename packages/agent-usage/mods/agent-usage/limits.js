@@ -251,7 +251,7 @@ export function short(b, now) {
 // One forecast per agent in sidebar order. Each speaks for that agent's most urgent window.
 // copilot: { pct, resets, start, at } of its month, or null. Claude's and Copilot's readings are
 // dimmed, and said "as of" their time, after 6 hours (Codex's comes with its own use).
-export function widgetRows(claude, codex, now, copilot = null) {
+export function widgetRows(claude, codex, now, copilot = null, agy = null) {
   const old = (x) => x?.at != null && now - x.at > 6 * HOUR_MS;
   const blocks = [];
   const expired = new Map();
@@ -275,6 +275,8 @@ export function widgetRows(claude, codex, now, copilot = null) {
   if (quota?.resets && !quota.unlimited && (quota.pct != null || !quota.start)) {
     add("copilot", quota === chat ? "Copilot Chat" : "Copilot", quota, quota.resets - quota.start);
   }
+  add("agy", "Agy", agy, WEEK_MS);
+  add("agy", "Agy 5h", agy?.fiveHour, 5 * HOUR_MS);
   const ranked = blocks.sort((a, b) => b.rank - a.rank || b.priority - a.priority);
   const rows = [];
   for (const { id: agent, name } of AGENTS) {
@@ -285,7 +287,7 @@ export function widgetRows(claude, codex, now, copilot = null) {
       continue;
     }
     const { label, weekly, b } = worst;
-    const reading = agent === "claude" ? claude : agent === "copilot" ? quota : codex?.week;
+    const reading = agent === "claude" ? claude : agent === "copilot" ? quota : agent === "agy" ? agy : codex?.week;
     const stale = agent !== "codex" && old(reading);
     const bu = weekly && !stale ? burn(reading, reading.at ?? now, now) : null;
     const pct = Math.round(b.pct);

@@ -115,8 +115,8 @@ const fx = makeHome();
 const doc = run(fx.home, ['--no-state', '--no-devcontainers']);
 const cop = (d = doc) => pick(d.rows, { agent: 'copilot' });
 
-test('the collector stays under 120 KB: it runs as one `node -e` argument on other machines', () => {
-  assert.ok(fs.statSync(SCRIPT).size < 120 * 1024, `collect.mjs is ${fs.statSync(SCRIPT).size} bytes`);
+test('the collector stays bounded; main.js uses runRemote() past 100 KB', () => {
+  assert.ok(fs.statSync(SCRIPT).size < 200 * 1024, `collect.mjs is ${fs.statSync(SCRIPT).size} bytes`);
 });
 
 test('legacy replies count live, then gain unambiguous shutdown metrics without duplicating usage records', () => {
@@ -794,13 +794,14 @@ test('the widget: Copilot\'s reading from the limits step, its row, old after 6 
   assert.deepEqual(widgetRows(claude, codex, NOW), widgetRows(claude, codex, NOW, null));
 });
 
-test('usage-agents.js: Claude, Codex, Copilot, each on unless its switch is false', () => {
-  assert.deepEqual(AGENT_IDS, ['claude', 'codex', 'copilot']);
+test('usage-agents.js: Claude, Codex, Copilot, Agy, each on unless its switch is false', () => {
+  assert.deepEqual(AGENT_IDS, ['claude', 'codex', 'copilot', 'agy']);
   for (const a of AGENTS) for (const k of ['id', 'name', 'long', 'icon', 'files', 'limit', 'window', 'cost']) assert.ok(a[k], `${a.id} ${k}`);
   const store = { [agentKey('codex')]: false, [agentKey('claude')]: true };
   const shared = (k) => store[k];
   assert.equal(agentOn(shared, 'claude'), true);
   assert.equal(agentOn(shared, 'codex'), false);
   assert.equal(agentOn(shared, 'copilot'), true);
-  assert.deepEqual(agentsOn(shared), ['claude', 'copilot']);
+  assert.equal(agentOn(shared, 'agy'), true);
+  assert.deepEqual(agentsOn(shared), ['claude', 'copilot', 'agy']);
 });

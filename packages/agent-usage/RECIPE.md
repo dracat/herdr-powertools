@@ -1,6 +1,6 @@
 # Agent Usage
 
-See whether Claude Code, Codex and GitHub Copilot CLI will make it to their next reset. The sidebar shows their weekly limits at a glance. The larger view shows which projects spent the tokens and which are spending them now.
+See whether Claude Code, Codex, GitHub Copilot CLI and Antigravity CLI will make it to their next reset. The sidebar shows their limits at a glance. The larger view shows which projects spent the tokens and which are spending them now.
 
 ![Weekly limits and the projects using them](preview.png)
 

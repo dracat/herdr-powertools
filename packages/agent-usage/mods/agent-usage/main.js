@@ -44,7 +44,7 @@ import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, widgetRows, shortWhen as whenShort } from "./limits.js";
 import Glance, { agentIcon, publishLimits, DASHBOARD_LIMITS } from "./glance.js";
 import * as alias from "./alias.js";
-import { runRemote } from "./remote-run.js";
+import { runRemote, utf8Length } from "./remote-run.js";
 import { RULES, PRICES, SEEN, cleanRules, cleanPrices, rulesSig, seen as seenList } from "./model-rules.js";
 import { AGENTS as AGENT_LIST, AGENT_IDS, agentsOn } from "./usage-agents.js";
 
@@ -183,8 +183,9 @@ const pulse = { from: 0.35, to: 1, period: 1600 };
 // A Herdr agent that is Codex: its program's key, or the app it reports.
 const isCodex = (a) => a.program?.key === "codex" || /codex/i.test(a.app ?? "");
 const isCopilot = (a) => a.program?.key === "copilot" || /copilot/i.test(a.app ?? "");
-// Whose limit a Herdr agent eats: Codex's, Copilot's, or else Claude's.
-const kindOf = (a) => (isCodex(a) ? "codex" : isCopilot(a) ? "copilot" : "claude");
+const isAgy = (a) => a.program?.key === "agy" || a.program?.key === "antigravity" || /\b(agy|antigravity)\b/i.test(a.app ?? "");
+// Whose limit a Herdr agent eats: Codex's, Copilot's, Agy's, or else Claude's.
+const kindOf = (a) => (isCodex(a) ? "codex" : isCopilot(a) ? "copilot" : isAgy(a) ? "agy" : "claude");
 // A limit's window: Copilot's month (its view has `month`), else a week.
 const windowOf = (w) => (w?.month ? w.end - w.start : WEEK_MS);
 const windowName = (agent, w) => `${AGENTS[agent]} ${w?.month ? "month" : "week"}`;
@@ -391,9 +392,9 @@ export default class Usage extends View {
         try {
           script ??= readTextFile(`${dir}/collect.mjs`);
           const text = await script;
-          // On Windows the script as an argument is longer than a command line may be (32k
-          // characters, os error 206): there it runs from a copy on the machine (remote-run.js).
-          if (app()?.platform === "windows") {
+          // On Windows (32k cmdline) or when collect.mjs exceeds Linux's safe single-argument size
+          // (~100 KB), run from a cached copy on the remote machine (remote-run.js).
+          if (app()?.platform === "windows" || utf8Length(text) > 100_000) {
             return { machine: m.name, r: await runRemote(exec, m.name, text, flags, { tz, timeout: COLLECT_TIMEOUT }) };
           }
           const args = ["--input-type=module", "-e", text, "--", ...flags];
@@ -430,6 +431,7 @@ export default class Usage extends View {
       if (on.includes("claude")) weeks.claude = weekView(data, now, "claude");
       if (data.codex) weeks.codex = weekView(data, now, "codex");
       if (data.copilot) weeks.copilot = weekView(data, now, "copilot");
+      if (data.agy) weeks.agy = weekView(data, now, "agy");
       await cx.sleep(0);
       const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, windowOf(w), now) })));
       const claims = [];
@@ -445,7 +447,8 @@ export default class Usage extends View {
       const used = new Set(claims);
       for (const w of Object.values(weeks)) { for (const k of w.top) used.add(k); for (const [k] of w.pts ?? []) used.add(k); }
       for (const r of Object.values(ranges)) { for (const p of r.projects) used.add(p.key); for (const s of r.biggest) used.add(s.p); }
-      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, weeks.copilot ? ["claude", "codex", "copilot"] : undefined) : null;
+      const burnAgents = ["claude", "codex", ...(weeks.copilot ? ["copilot"] : []), ...(weeks.agy ? ["agy"] : [])];
+      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, burnAgents.length > 2 ? burnAgents : undefined) : null;
       for (const b of Object.values(burn ?? {})) for (const x of b.rows) used.add(x.p);
       const projects = {};
       for (const k of used) if (data.projects[k]) projects[k] = data.projects[k];
@@ -748,6 +751,11 @@ export default class Usage extends View {
       if (!x || x.pct == null || !x.windowMinutes || x.windowMinutes >= 10080 || !current("codex", x.resets)) continue;
       const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
       if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 hours" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+    }
+    const afh = weeks.agy?.fiveHour;
+    if (afh && afh.pct != null && current("agy", afh.resets)) {
+      const b = limitBlock(afh.pct, afh.resets, 5 * HOUR_MS, now);
+      if (b) rulers.push({ id: "agy-5h", agent: "agy", week: false, name: "Agy 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
     }
     const weekly = rulers.filter((r) => r.week);
     const worst = byDanger(weekly)[0]?.agent ?? Object.keys(weeks)[0] ?? "claude";
@@ -1587,7 +1595,7 @@ export default class Usage extends View {
         const day = d === today ? "today" : d === yesterday ? "yesterday" : now - s.last < 6 * 86_400_000 ? short(s.last) : date(s.last);
         const bits = [this.name(s.p), day];
         if (s.sub > 0.5) bits.push("mostly subagents");
-        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : (s.from ?? s.agent) === "codex" ? "Codex session" : "Untitled session";
+        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : (s.from ?? s.agent) === "codex" ? "Codex session" : (s.from ?? s.agent) === "agy" ? "Agy session" : "Untitled session";
         el.child(v_flex().flex_none().h(SESSION_H).when(i > 0, (d) => d.mt(SESSION_GAP))
           .child(h_flex().gap(8).items_center().text_size(BODY).line_height(1.3)
             .child(div().flex_1().min_w(0).truncate().child(title))
@@ -1702,7 +1710,7 @@ export default class Usage extends View {
     // Other models (rv.other, from a snapshot before them: none): each says which agent ran it,
     // and when the person gave it no price.
     const other = rv.other ?? [];
-    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0, rv.copilot?.[0]?.share ?? 0, other[0]?.share ?? 0) || 1;
+    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0, rv.copilot?.[0]?.share ?? 0, rv.agy?.[0]?.share ?? 0, other[0]?.share ?? 0) || 1;
     let groups = 0;
     const group = (agent, g, ms) => {
       if (!ms.length) return;
@@ -1737,6 +1745,7 @@ export default class Usage extends View {
     group("claude", rv.cgroup, rv.claude);
     group("codex", rv.xgroup, rv.codex);
     if (rv.copilot) group("copilot", rv.pgroup, rv.copilot);
+    if (rv.agy) group("agy", rv.agroup, rv.agy);
     group("other", rv.ogroup, other);
     el.child(three ? this.contain("usage-models-wheel", list, this.modelsScroll) : list);
     if (three) el.child(this.machines(t, rv, true));
@@ -1852,7 +1861,7 @@ export default class Usage extends View {
   // The weekly limits with earlier weeks: [agent, weeks].
   // The earlier weeks, by agent; and Copilot's earlier months, a row of their own.
   earlierGroups() {
-    return ["claude", "codex"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
+    return ["claude", "codex", "agy"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
   }
   earlierMonths() {
     const e = this.snap?.weeks?.copilot?.earlier ?? [];
@@ -2022,8 +2031,9 @@ export default class Usage extends View {
     const yearH = 1 + 10 + 15 + 7 * pitch + 5 + 14 + 10 + (yearOne ? 0 : 14 + 28 + 3 * ROW_H);
     const three = W >= THREE_COLUMNS;
     const burn = this.burnLines();
-    // Three limits sit side by side from WIDE_THREE; two from WIDE_CHARTS.
-    const wideAt = this.weekly().length > 2 ? WIDE_THREE : WIDE_CHARTS;
+    // Three limits sit side by side from WIDE_THREE; two from WIDE_CHARTS; four+ take turns.
+    const count = this.weekly().length;
+    const wideAt = count > 3 ? Infinity : count > 2 ? WIDE_THREE : WIDE_CHARTS;
     const notes = this.reading().verdicts.length;
     const stackNotes = W < wideAt && notes > 1;
     const headlineH = stackNotes ? STACKED_HEADLINE_H + (notes - 2) * STACKED_NOTE_H : HEADLINE_H;

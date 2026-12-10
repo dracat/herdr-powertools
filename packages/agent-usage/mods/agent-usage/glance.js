@@ -30,7 +30,7 @@ const COLLECT = () => `${appHome()}/mods/agent-usage/collect.mjs`;
 const LIMITS_TIMEOUT = 20_000;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
 const CODEX_SESSIONS = () => `${home()}/.codex/sessions`;
-const SIDE_ID = "usage-side", SIDE_H = 62, SIDE_H3 = 84;
+const SIDE_ID = "usage-side", SIDE_H = 62, SIDE_H3 = 84, SIDE_H4 = 104;
 export const DASHBOARD_LIMITS = "agent-usage.limits";
 const TICK = 60_000;
 const CODEX_EVERY = 5 * 60_000;
@@ -83,10 +83,15 @@ function snapshotCopilot(s) {
     entitlement: w.entitlement ?? null, unlimited: w.unlimited === true, ...(w.free && { free: w.free }) };
 }
 
+function snapshotAgy(s) {
+  const w = s?.weeks?.agy;
+  return w?.at != null ? { at: w.at, pct: w.pct ?? null, resets: w.end ?? w.stale ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null;
+}
+
 function snapshotLimits(s) {
   const w = s.weeks.claude;
   const claude = w?.at != null ? { at: w.at, pct: w.pct ?? null, resets: w.end ?? w.stale ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null;
-  return { at: s.at, agents: s.agents, claude, codex: snapshotCodex(s), copilot: snapshotCopilot(s) };
+  return { at: s.at, agents: s.agents, claude, codex: snapshotCodex(s), copilot: snapshotCopilot(s), agy: snapshotAgy(s) };
 }
 
 export function publishLimits(s) {
@@ -106,6 +111,8 @@ export default class Glance {
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
     this.copilot = null;   // its month: the limits step's or the snapshot's, the newer
+    this.agy = null;       // Agy's limits: collect.mjs --agy-limits or the snapshot's
+    this.agyAt = 0;
     this.dashboardAt = 0;
     this.enabled = agentsOn(shared);
     this.pollId = 0;
@@ -131,6 +138,12 @@ export default class Glance {
       this.codexAt = update.at;
     }
     if (update.copilot && (update.copilot.at ?? 0) >= (this.copilot?.at ?? 0)) this.copilot = update.copilot;
+    if (!this.agy || !update.agents || update.agents.includes("agy")) {
+      if (update.agy && (update.agy.at ?? 0) >= (this.agy?.at ?? 0)) {
+        this.agy = update.agy;
+        this.agyAt = update.at;
+      }
+    }
     return this.updateShown(now);
   }
 
@@ -145,13 +158,15 @@ export default class Glance {
     const dashboardAt = this.dashboardAt;
     try {
       const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
+      const checkAgy = forceCodex || now - this.agyAt >= CODEX_EVERY;
       const enabled = this.enabled;
       const on = (id) => enabled.includes(id);
       const step = on("claude") || on("copilot") ? this.readLimits(on) : Promise.resolve(undefined);
-      const [local, codex, copilot] = await Promise.all([
+      const [local, codex, copilot, agy] = await Promise.all([
         on("claude") ? step.then((l) => this.readClaude(l)) : null,
         !on("codex") ? null : checkCodex ? this.readCodex(id) : this.codex,
         on("copilot") ? step.then((l) => this.readCopilot(l)) : null,
+        !on("agy") ? null : checkAgy ? this.readAgy() : this.agy,
       ]);
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
@@ -171,6 +186,10 @@ export default class Glance {
         if (checkCodex) this.codexAt = now;
       }
       if (on("copilot")) this.copilot = copilot;
+      if (on("agy")) {
+        this.agy = agy;
+        if (checkAgy) this.agyAt = now;
+      }
       if (this.updateShown(Date.now())) cx.notify();
     } finally {
       if (manual) {
@@ -182,7 +201,7 @@ export default class Glance {
 
   updateShown(now) {
     const on = (id) => this.enabled.includes(id);
-    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") ? this.copilot : null);
+    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") ? this.copilot : null, on("agy") ? this.agy : null);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -254,13 +273,31 @@ export default class Glance {
     return best ?? null;
   }
 
-  // The layout's widget block, 62 px, grows to 84 while it shows three rows, and back. Never a
+  // Agy's reading: `collect.mjs --agy-limits`, falling back to the previous reading or snapshot.
+  async readAgy() {
+    try {
+      const r = await exec("node", [COLLECT(), "--agy-limits"], { timeout: LIMITS_TIMEOUT });
+      const a = r.code === 0 ? JSON.parse(r.stdout)?.limits?.agy : undefined;
+      if (a && typeof a === "object") {
+        const w = a.week;
+        if ((w && w.pct != null) || (a.fiveHour && a.fiveHour.pct != null)) {
+          return { pct: w?.pct ?? null, resets: w?.resets ?? null, samples: w?.samples ?? [], fiveHour: a.fiveHour ?? null, at: a.at ?? null };
+        }
+      }
+    } catch {}
+    if (this.agy) return this.agy;
+    const dash = shared(DASHBOARD_LIMITS)?.agy;
+    if (dash) return dash;
+    try { return snapshotAgy(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null")); } catch { return null; }
+  }
+
+  // The layout's widget block, 62 px, grows to 84 / 104 while it shows three / four rows, and back. Never a
   // block of another height: its height is the person's. Run in a task, never in a draw.
   fitBlock(rows) {
     const block = find(layout(), SIDE_ID);
     const px = block?.size?.px;
-    const want = rows >= 3 ? SIDE_H3 : SIDE_H;
-    if (!block || px === want || (px !== SIDE_H && px !== SIDE_H3)) return;
+    const want = rows >= 4 ? SIDE_H4 : rows === 3 ? SIDE_H3 : SIDE_H;
+    if (!block || px === want || (px !== SIDE_H && px !== SIDE_H3 && px !== SIDE_H4)) return;
     try { run("layout.resize", { id: SIDE_ID, px: want }); } catch {}
   }
 

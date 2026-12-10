@@ -45,6 +45,14 @@ GitHub Copilot CLI writes `~/.copilot/session-state/<session>/events.jsonl` (`CO
 
 In the isolated Herdr screenshot fixture, changing each agent’s shared switch updated the sidebar and the open dialog, including turning all three off and back on. An expired Codex sample showed “Awaiting reading” in the widget and dialog and a dash in the rail. The next week’s 0% restored the percentage and chart. The settings switches themselves were not clicked by hand.
 
+## Antigravity / Agy (issue #66)
+
+Antigravity CLI (`agy`) writes conversation transcripts to `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` (skipping `transcript_full.jsonl` beside it). `PLANNER_RESPONSE` lines carry `input_tokens` (already uncached), `output_tokens`, `cache_read_tokens`, `model` and `created_at`, deduplicated by `step_index` per file. Project workspace URIs (`file://...`, including Windows `file:///C:/...`), session titles and sub-agent flags (`parent_conversation_id`, `nesting_depth`, `conversation_parents`) are read read-only from `conversation_summaries.db` via `node:sqlite` (falling back to `sqlite3 -json -readonly` and `history.jsonl`). `agy` models stay in their own Models group (`agy` / `agroup`, unpriced, out of `Other models`).
+
+- **Quotas:** `agy` holds quota in memory in its language server and does not write a local cache file, so `agyLimits()` runs the official `agy usage --json` subcommand (picking the most-consumed active `weekly` and `5h` buckets across quota groups, `pct = (1 - remaining_fraction) * 100`). `--agy-limits` runs this step alone for the sidebar widget on its 5-minute `CODEX_EVERY` cadence (never on the 60-second `--limits` tick). Weekly trails and recent 90-minute samples are stored in `limits.json` (`agyWeeks`, `agySamples`). When `--no-agy` / `agent-usage.agy` is off, neither transcripts nor `agy usage --json` are run. If `agy` is absent, offline or times out, collection falls back to transcripts-only without error.
+- **Tests:** `agy.test.mjs` uses `HERDR_USAGE_AGY` (`["<node>", "<fake-script>"]`, matching `HERDR_USAGE_DOCKER`) so tests run identically on Linux, macOS and Windows.
+- **Remote execution:** `main.js` routes remote runs through `runRemote()` (`remote-run.js`) whenever `app()?.platform === "windows"` or `utf8Length(text) > 100_000`, so `collect.mjs` does not hit Linux's 128 KiB single-argv limit.
+
 ## Behavior to preserve
 
 - It only reads, and it asks the network nothing. The limits come from the file the statusline writes and from Codex's own session files, never from Anthropic's undocumented usage endpoint or the Keychain: other mods that use it report it refusing for hours.
