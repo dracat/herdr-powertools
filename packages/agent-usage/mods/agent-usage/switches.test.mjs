@@ -12,7 +12,7 @@ const dashboard = "agent-usage.limits";
 test("the widget applies switches on redraw and ignores a poll for the old selection", async () => {
   const { cx, settle } = events();
   const now = Date.now(), week = { at: now, pct: 0, resets: now + WEEK_MS };
-  const state = { [dashboard]: { at: now, claude: week, codex: { week }, copilot: { ...week, start: now - WEEK_MS } } };
+  const state = { [dashboard]: { at: now, claude: week, codex: { week }, copilot: { ...week, start: now - WEEK_MS }, grok: { at: now, cost: 1.5, tok: 100 } } };
   const shared = key => state[key];
   const mod = view(source("glance.js"), { shared, checking: () => true, AGENTS, agentsOn, widgetRows,
     theme: () => ({}), layout: () => null });
@@ -22,12 +22,13 @@ test("the widget applies switches on redraw and ignores a poll for the old selec
   mod.readLimits = async on => { polls.push(AGENT_IDS.filter(on)); return {}; };
   mod.readClaude = async () => week;
   mod.readCopilot = async () => state[dashboard].copilot;
+  mod.readGrok = async () => state[dashboard].grok;
   let release;
   mod.readCodex = () => new Promise(resolve => { release = resolve; });
   assert.deepEqual(mod.render(cx), AGENT_IDS);
   const old = mod.look(cx, true);
   state["agent-usage.codex"] = false;
-  assert.deepEqual(mod.render(cx), ["claude", "copilot"]);
+  assert.deepEqual(mod.render(cx), ["claude", "copilot", "grok"]);
   await settle();
   release({ week: { ...week, pct: 99 } });
   await old;
@@ -36,7 +37,7 @@ test("the widget applies switches on redraw and ignores a poll for the old selec
   assert.deepEqual(mod.render(cx), AGENT_IDS);
   assert.equal(mod.shown[1].pct, 0);
   await settle();
-  assert.deepEqual(polls, [AGENT_IDS, ["claude", "copilot"], AGENT_IDS]);
+  assert.deepEqual(polls, [AGENT_IDS, ["claude", "copilot", "grok"], AGENT_IDS]);
 });
 
 test("the open panel discards a superseded collection and refreshes the latest switches once", async () => {
@@ -49,6 +50,7 @@ test("the open panel discards a superseded collection and refreshes the latest s
   const old = mod.collect(cx);
   state["agent-usage.claude"] = false;
   state["agent-usage.codex"] = false;
+  state["agent-usage.grok"] = false;
   mod.followSettings(cx, agentsOn(shared));
   finish({ code: 0, stdout: "{}" });
   await old;

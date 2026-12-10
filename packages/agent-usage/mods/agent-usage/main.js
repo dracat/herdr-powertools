@@ -44,7 +44,7 @@ import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, widgetRows, shortWhen as whenShort } from "./limits.js";
 import Glance, { agentIcon, publishLimits, DASHBOARD_LIMITS } from "./glance.js";
 import * as alias from "./alias.js";
-import { runRemote } from "./remote-run.js";
+import { runRemote, utf8Length } from "./remote-run.js";
 import { RULES, PRICES, SEEN, cleanRules, cleanPrices, rulesSig, seen as seenList } from "./model-rules.js";
 import { AGENTS as AGENT_LIST, AGENT_IDS, agentsOn } from "./usage-agents.js";
 
@@ -183,8 +183,9 @@ const pulse = { from: 0.35, to: 1, period: 1600 };
 // A Herdr agent that is Codex: its program's key, or the app it reports.
 const isCodex = (a) => a.program?.key === "codex" || /codex/i.test(a.app ?? "");
 const isCopilot = (a) => a.program?.key === "copilot" || /copilot/i.test(a.app ?? "");
-// Whose limit a Herdr agent eats: Codex's, Copilot's, or else Claude's.
-const kindOf = (a) => (isCodex(a) ? "codex" : isCopilot(a) ? "copilot" : "claude");
+const isGrok = (a) => a.program?.key === "grok" || /\bgrok\b/i.test(a.app ?? "");
+// Whose limit a Herdr agent eats: Codex's, Copilot's, Grok's, or else Claude's.
+const kindOf = (a) => (isCodex(a) ? "codex" : isCopilot(a) ? "copilot" : isGrok(a) ? "grok" : "claude");
 // A limit's window: Copilot's month (its view has `month`), else a week.
 const windowOf = (w) => (w?.month ? w.end - w.start : WEEK_MS);
 const windowName = (agent, w) => `${AGENTS[agent]} ${w?.month ? "month" : "week"}`;
@@ -391,9 +392,9 @@ export default class Usage extends View {
         try {
           script ??= readTextFile(`${dir}/collect.mjs`);
           const text = await script;
-          // On Windows the script as an argument is longer than a command line may be (32k
-          // characters, os error 206): there it runs from a copy on the machine (remote-run.js).
-          if (app()?.platform === "windows") {
+          // On Windows, or once collect.mjs grows past 100 KB (a single `node -e` arg hits Linux's
+          // MAX_ARG_STRLEN 128 KB cap), run it from a copy on the machine (remote-run.js).
+          if (app()?.platform === "windows" || utf8Length(text) > 100_000) {
             return { machine: m.name, r: await runRemote(exec, m.name, text, flags, { tz, timeout: COLLECT_TIMEOUT }) };
           }
           const args = ["--input-type=module", "-e", text, "--", ...flags];
@@ -453,10 +454,22 @@ export default class Usage extends View {
       // opened, in ms. Only read by people.
       const took = { run: tRun - t0, parse: tParse - tRun, reduce: tReduce - tParse, rows: data.rows.length, render: this.drawMost };
       const lx = data.codex;
+      let grok = null;
+      if (on.includes("grok")) {
+        const today = shiftDay(now, 0);
+        let cost = 0, tok = 0;
+        for (const r of data.rows) {
+          if (r.a !== "grok" || r.day !== today) continue;
+          cost += r.cost;
+          tok += r.T;
+        }
+        grok = { at: now, cost: Math.round(cost * 1e6) / 1e6, tok };
+      }
       // `agents`: the agents that were on (usage-agents.js), so the next open shows no other's.
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, agents: on, rules: rulesSig(rules, prices), weeks, claims,
         codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
+        ...(grok ? { grok } : {}),
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
       };
@@ -1587,7 +1600,8 @@ export default class Usage extends View {
         const day = d === today ? "today" : d === yesterday ? "yesterday" : now - s.last < 6 * 86_400_000 ? short(s.last) : date(s.last);
         const bits = [this.name(s.p), day];
         if (s.sub > 0.5) bits.push("mostly subagents");
-        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : (s.from ?? s.agent) === "codex" ? "Codex session" : "Untitled session";
+        const from = s.from ?? s.agent;
+        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : from === "codex" ? "Codex session" : from === "grok" ? "Grok session" : "Untitled session";
         el.child(v_flex().flex_none().h(SESSION_H).when(i > 0, (d) => d.mt(SESSION_GAP))
           .child(h_flex().gap(8).items_center().text_size(BODY).line_height(1.3)
             .child(div().flex_1().min_w(0).truncate().child(title))
@@ -1702,7 +1716,7 @@ export default class Usage extends View {
     // Other models (rv.other, from a snapshot before them: none): each says which agent ran it,
     // and when the person gave it no price.
     const other = rv.other ?? [];
-    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0, rv.copilot?.[0]?.share ?? 0, other[0]?.share ?? 0) || 1;
+    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0, rv.copilot?.[0]?.share ?? 0, rv.grok?.[0]?.share ?? 0, other[0]?.share ?? 0) || 1;
     let groups = 0;
     const group = (agent, g, ms) => {
       if (!ms.length) return;
@@ -1737,6 +1751,7 @@ export default class Usage extends View {
     group("claude", rv.cgroup, rv.claude);
     group("codex", rv.xgroup, rv.codex);
     if (rv.copilot) group("copilot", rv.pgroup, rv.copilot);
+    if (rv.grok) group("grok", rv.ggroup, rv.grok);
     group("other", rv.ogroup, other);
     el.child(three ? this.contain("usage-models-wheel", list, this.modelsScroll) : list);
     if (three) el.child(this.machines(t, rv, true));

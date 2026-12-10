@@ -31,6 +31,9 @@
 // on the person's own key (`byok`) is an other model's row (from "copilot"), out of its limit. Its
 // limit is a month's (`copilot.month`), drawn by weekView with a day a slot.
 //
+// Grok (agent "grok") is also its own agent: its rows carry tokens and cost from `grok usage` and
+// have no plan limit here.
+//
 // Every part of a v2 or v3 document (top, recent, limits.*.weeks, took.docker) is optional: an
 // older document leaves that part out. The results are plain data, small enough to keep as the
 // snapshot shown at the next open.
@@ -199,7 +202,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
     const auto = { claude: new Set(listOf(doc.other?.claude)), codex: new Set(listOf(doc.other?.codex)) };
     const memo = new Map();
     const other = (agent, model) => {
-      if (agent === "copilot") return false;
+      if (agent === "copilot" || agent === "grok") return false;
       const a = agent === "codex" ? "codex" : "claude";
       const k = `${a}\n${model}`;
       let v = memo.get(k);
@@ -229,8 +232,9 @@ export function prepare(docs, now, rules = {}, prices = {}) {
       const tok = [r.in ?? 0, r.out ?? 0, r.cw ?? 0, r.cr ?? 0];
       const model = r.model ?? "unknown";
       const cop = r.agent === "copilot";
-      const oth = cop ? (r.byok === true ? { price: null } : false) : other(r.agent, model);
-      if (!cop) models.get(`${r.agent === "codex" ? "codex" : "claude"}\n${model}`).T += tok[0] + tok[1] + tok[2] + tok[3];
+      const gr = r.agent === "grok";
+      const oth = cop ? (r.byok === true ? { price: null } : false) : gr ? false : other(r.agent, model);
+      if (!cop && !gr) models.get(`${r.agent === "codex" ? "codex" : "claude"}\n${model}`).T += tok[0] + tok[1] + tok[2] + tok[3];
       // An other model's printed cost is the one Claude Code made up: its cost is the person's
       // price for it, an estimate, or none.
       const priced = oth ? oth.price !== null : typeof r.cost === "number";
@@ -250,7 +254,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
     }
     for (const s of Array.isArray(doc.top) ? doc.top : []) {
       if (!s || !Number.isFinite(s.last)) continue;
-      const from = s.agent === "codex" || s.agent === "copilot" ? s.agent : "claude";
+      const from = s.agent === "codex" || s.agent === "copilot" || s.agent === "grok" ? s.agent : "claude";
       let cost = typeof s.cost === "number" ? s.cost : null;
       const tok = typeof s.tok === "number" ? s.tok : 0;
       // Its other models' printed cost is taken out, and what the person's prices make of their
@@ -347,7 +351,7 @@ export function prepare(docs, now, rules = {}, prices = {}) {
 // n60, last }, and what Copilot was charged in the last hour, in its unit (pr60: left out when
 // none of its calls say, as records without credits in a collection counted in credits).
 function addRecent(map, p, x) {
-  const agent = x.agent === "codex" || x.agent === "other" || x.agent === "copilot" ? x.agent : "claude";
+  const agent = x.agent === "codex" || x.agent === "other" || x.agent === "copilot" || x.agent === "grok" ? x.agent : "claude";
   const k = `${agent}\n${p}`;
   const o = map.get(k) ?? { p, agent, tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
   const cost = x.cost60 ?? 0;
@@ -700,15 +704,15 @@ export function rangeView(data, id, filter, now, claims) {
   // other models; each group keeps its own totals. A model with no price says so (`priced`); an
   // other model is named as written and says which agent ran it (`from`).
   const groups = {};
-  for (const a of ["claude", "codex", "copilot", "other"]) groups[a] = { T: 0, cost: 0, est: 0, models: new Map() };
+  for (const a of ["claude", "codex", "copilot", "grok", "other"]) groups[a] = { T: 0, cost: 0, est: 0, models: new Map() };
   let subT = 0;
   for (const r of mine) {
-    const g = groups[r.a === "codex" || r.a === "other" || r.a === "copilot" ? r.a : "claude"];
+    const g = groups[r.a === "codex" || r.a === "other" || r.a === "copilot" || r.a === "grok" ? r.a : "claude"];
     g.T += r.T; g.cost += r.cost; g.est += r.est;
     if (r.pr !== undefined) g.pr = (g.pr ?? 0) + r.pr;
     if (r.sub) subT += r.T;
     // An other model ran through Claude Code and through Codex is a row for each.
-    const from = r.from === "codex" || r.from === "copilot" ? r.from : "claude";
+    const from = r.from === "codex" || r.from === "copilot" || r.from === "grok" ? r.from : "claude";
     const k = g === groups.other ? `${from}\n${r.model}` : r.model;
     const m = g.models.get(k) ?? { id: r.model, T: 0, cost: 0, est: 0, priced: false, from };
     m.T += r.T; m.cost += r.cost; m.est += r.est; if (r.priced) m.priced = true;
@@ -735,6 +739,7 @@ export function rangeView(data, id, filter, now, claims) {
     machines, claude: list(groups.claude), codex: list(groups.codex), cgroup: total(groups.claude), xgroup: total(groups.codex),
     other: list(groups.other), ogroup: total(groups.other),
     ...(groups.copilot.models.size ? { copilot: list(groups.copilot), pgroup: { ...total(groups.copilot), ...(data.credits ? { credits: true } : {}) } } : {}),
+    ...(groups.grok.models.size ? { grok: list(groups.grok), ggroup: total(groups.grok) } : {}),
     sub: T > 0 ? subT / T : null, older, empty: mine.length === 0,
   };
 }

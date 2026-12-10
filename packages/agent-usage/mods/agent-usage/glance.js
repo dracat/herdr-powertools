@@ -7,14 +7,17 @@
 // too; without node, they read the cache file and its age themselves. For Copilot, its user
 // cache's newest reading (copilot-user-cache.json, a few KB), or the dialog's when newer. Every
 // CODEX_EVERY, one small `sh` (CODEX_READ) prints the last rate_limits lines of the newest Codex
-// session file, and without one the dialog's snapshot stands in. Every dashboard collection
-// publishes its limits to the widget. Its refresh button reads every agent immediately using the
-// same light poll. An agent turned off in Power Tools Settings (usage-agents.js) is not read.
+// session file, and without one the dialog's snapshot stands in. Grok has no plan percentage here:
+// every CODEX_EVERY the widget also runs `collect.mjs --grok-today` and, when today has spend,
+// adds a row of today's dollars. Every dashboard collection publishes its limits to the widget.
+// Its refresh button reads every agent immediately using the same light poll. An agent turned off
+// in Power Tools Settings (usage-agents.js) is not read.
 //
 // Each agent has a row for its most urgent window. Hovering any row previews its reading in the
-// shared footer. The rail keeps every icon and percentage, with the full reading on hover. With three
-// rows, the layout's `usage-side` block grows from SIDE_H to SIDE_H3 (and back), and only from
-// those heights: a block of another height is the person's, and keeps it.
+// shared footer. The rail keeps every icon and percentage (or spend), with the full reading on
+// hover. With three or four rows, the layout's `usage-side` block grows from SIDE_H to SIDE_H3 /
+// SIDE_H4 (and back), and only from those heights: a block of another height is the person's, and
+// keeps it.
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -30,7 +33,7 @@ const COLLECT = () => `${appHome()}/mods/agent-usage/collect.mjs`;
 const LIMITS_TIMEOUT = 20_000;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
 const CODEX_SESSIONS = () => `${home()}/.codex/sessions`;
-const SIDE_ID = "usage-side", SIDE_H = 62, SIDE_H3 = 84;
+const SIDE_ID = "usage-side", SIDE_H = 62, SIDE_H3 = 84, SIDE_H4 = 104;
 export const DASHBOARD_LIMITS = "agent-usage.limits";
 const TICK = 60_000;
 const CODEX_EVERY = 5 * 60_000;
@@ -49,10 +52,18 @@ const MONO = () => settings()?.font_family ?? "JetBrains Mono";
 // The agents' own icons, in full color, from the app's home.
 // "other": the models that are neither agent's own vendor's (issue #38), a glyph of this mod's.
 export const ICON = { ...Object.fromEntries(AGENTS.map((a) => [a.id, a.icon])), other: "mods/agent-usage/other.svg" };
-// A one-color glyph (Copilot's, `fill="currentColor"`) is tinted with the theme's text color: as
-// an image it would draw black, unseen on a dark theme.
+// A one-color glyph (Copilot's, Grok's, `fill="currentColor"`) is tinted with the theme's text
+// color: as an image it would draw black, unseen on a dark theme.
 const TINT = new Set(AGENTS.filter((a) => a.tint).map((a) => a.id));
 export const agentIcon = (agent, size) => (TINT.has(agent) ? svg(ICON[agent]).text_color(theme().foreground) : image(ICON[agent] ?? ICON.claude)).w(size).h(size).flex_none();
+
+// Grok's own cost for the local day, shown where a quota percent would be.
+function grokMoney(v) {
+  if (!(v > 0)) return "$0";
+  if (v < 0.01) return "<$0.01";
+  if (v < 100) return `$${v.toFixed(2)}`;
+  return `$${Math.round(v)}`;
+}
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -86,7 +97,7 @@ function snapshotCopilot(s) {
 function snapshotLimits(s) {
   const w = s.weeks.claude;
   const claude = w?.at != null ? { at: w.at, pct: w.pct ?? null, resets: w.end ?? w.stale ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null;
-  return { at: s.at, agents: s.agents, claude, codex: snapshotCodex(s), copilot: snapshotCopilot(s) };
+  return { at: s.at, agents: s.agents, claude, codex: snapshotCodex(s), copilot: snapshotCopilot(s), grok: s.grok ?? null };
 }
 
 export function publishLimits(s) {
@@ -106,6 +117,8 @@ export default class Glance {
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
     this.copilot = null;   // its month: the limits step's or the snapshot's, the newer
+    this.grok = null;      // { at, cost, tok, n }: today's spend from --grok-today or the snapshot
+    this.grokAt = 0;
     this.dashboardAt = 0;
     this.enabled = agentsOn(shared);
     this.pollId = 0;
@@ -131,6 +144,12 @@ export default class Glance {
       this.codexAt = update.at;
     }
     if (update.copilot && (update.copilot.at ?? 0) >= (this.copilot?.at ?? 0)) this.copilot = update.copilot;
+    if (!this.grok || !update.agents || update.agents.includes("grok")) {
+      if (update.grok !== undefined) {
+        this.grok = update.grok;
+        this.grokAt = update.at;
+      }
+    }
     return this.updateShown(now);
   }
 
@@ -145,13 +164,15 @@ export default class Glance {
     const dashboardAt = this.dashboardAt;
     try {
       const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
+      const checkGrok = forceCodex || now - this.grokAt >= CODEX_EVERY;
       const enabled = this.enabled;
       const on = (id) => enabled.includes(id);
       const step = on("claude") || on("copilot") ? this.readLimits(on) : Promise.resolve(undefined);
-      const [local, codex, copilot] = await Promise.all([
+      const [local, codex, copilot, grok] = await Promise.all([
         on("claude") ? step.then((l) => this.readClaude(l)) : null,
         !on("codex") ? null : checkCodex ? this.readCodex(id) : this.codex,
         on("copilot") ? step.then((l) => this.readCopilot(l)) : null,
+        !on("grok") ? null : checkGrok ? this.readGrok() : this.grok,
       ]);
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
@@ -171,6 +192,10 @@ export default class Glance {
         if (checkCodex) this.codexAt = now;
       }
       if (on("copilot")) this.copilot = copilot;
+      if (on("grok")) {
+        if (grok) this.grok = grok;
+        if (checkGrok) this.grokAt = now;
+      }
       if (this.updateShown(Date.now())) cx.notify();
     } finally {
       if (manual) {
@@ -183,6 +208,14 @@ export default class Glance {
   updateShown(now) {
     const on = (id) => this.enabled.includes(id);
     const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") ? this.copilot : null);
+    if (on("grok") && this.grok && (this.grok.tok > 0 || this.grok.cost > 0)) {
+      shown.push({
+        agent: "grok", label: "Grok", spend: true,
+        cost: this.grok.cost ?? 0, tok: this.grok.tok ?? 0,
+        words: `${grokMoney(this.grok.cost ?? 0)} today`,
+        level: "ok", weekly: false, pct: 0, even: 0, old: false, rate: null,
+      });
+    }
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -254,13 +287,26 @@ export default class Glance {
     return best ?? null;
   }
 
-  // The layout's widget block, 62 px, grows to 84 while it shows three rows, and back. Never a
-  // block of another height: its height is the person's. Run in a task, never in a draw.
+  // Grok's spend for the local day, from the collector's --grok-today step.
+  async readGrok() {
+    try {
+      const r = await exec("node", [COLLECT(), "--grok-today"], { timeout: 25_000 });
+      if (r.code !== 0) return null;
+      const g = JSON.parse(r.stdout);
+      return g && typeof g === "object" ? g : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The layout's widget block, 62 px, grows to 84 / 104 while it shows three or four rows, and
+  // back. Never a block of another height: its height is the person's. Run in a task, never in a
+  // draw.
   fitBlock(rows) {
     const block = find(layout(), SIDE_ID);
     const px = block?.size?.px;
-    const want = rows >= 3 ? SIDE_H3 : SIDE_H;
-    if (!block || px === want || (px !== SIDE_H && px !== SIDE_H3)) return;
+    const want = rows >= 4 ? SIDE_H4 : rows === 3 ? SIDE_H3 : SIDE_H;
+    if (!block || px === want || (px !== SIDE_H && px !== SIDE_H3 && px !== SIDE_H4)) return;
     try { run("layout.resize", { id: SIDE_ID, px: want }); } catch {}
   }
 
@@ -309,9 +355,14 @@ export default class Glance {
   }
 
   tip(x) {
+    if (x.spend) return `${x.label} today · ${x.words}`;
     if (x.reset) return `${x.label} · Awaiting reading since the reset`;
     const reading = x.old && x.level !== "out" ? x.words : `${x.pct}% used · ${x.words}`;
     return `${x.label}${x.weekly ? " week" : x.month ? " month" : ""} · ${reading}${x.rate ? ` · last hour ${x.rate}` : ""}`;
+  }
+
+  spendValue(t, x, size) {
+    return div().flex_none().text_right().font_family(MONO()).text_size(size).font_semibold().text_color(t.foreground).child(grokMoney(x.cost));
   }
 
   side(t, rows, width) {
@@ -334,9 +385,10 @@ export default class Glance {
       const row = preview(v_flex().gap(4), x);
       row.child(h_flex().gap(5).items_center()
         .child(agentIcon(x.agent, 12))
-        .child(div().flex_1().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.weekly ? `${x.label} week` : x.month ? `${x.label} month` : x.label))
-        .when(!x.reset, (d) => d.child(div().font_family(mono).text_size(13).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`))));
-      if (!x.reset) row.child(this.track(t, x, 4, 8));
+        .child(div().flex_1().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.spend ? `${x.label} today` : x.weekly ? `${x.label} week` : x.month ? `${x.label} month` : x.label))
+        .when(Boolean(x.spend), (d) => d.child(this.spendValue(t, x, 13)))
+        .when(!x.spend && !x.reset, (d) => d.child(div().font_family(mono).text_size(13).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`))));
+      if (!x.spend && !x.reset) row.child(this.track(t, x, 4, 8));
       el.child(row);
     } else {
       el.gap(5);
@@ -349,8 +401,9 @@ export default class Glance {
         row.child(h_flex().w(nameW).flex_none().gap(5).items_center()
           .child(agentIcon(x.agent, 12))
           .child(div().min_w(0).truncate().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.label)))
-          .when(Boolean(x.reset), (d) => d.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(x.words)))
-          .when(!x.reset, (d) => d.child(div().flex_1().min_w(0).child(this.track(t, x, 4, 8)))
+          .when(Boolean(x.spend), (d) => d.child(div().flex_1()).child(this.spendValue(t, x, 12)))
+          .when(!x.spend && Boolean(x.reset), (d) => d.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(x.words)))
+          .when(!x.spend && !x.reset, (d) => d.child(div().flex_1().min_w(0).child(this.track(t, x, 4, 8)))
             .child(div().w(32).flex_none().text_right().font_family(mono).text_size(12).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`)));
         el.child(row);
       }
@@ -381,8 +434,8 @@ export default class Glance {
       el.child(v_flex().id(`usage-rail-${x.agent}`).items_center().tooltip(this.tip(x))
         .child(h_flex().gap(2).items_center().h(14)
           .child(agentIcon(x.agent, 10))
-          .child(div().font_family(MONO()).text_size(10.5).font_semibold().text_color(x.old ? t.dim : levelColor(x.level, t)).child(x.reset ? "—" : `${x.pct}%`)))
-        .when(!x.reset, (d) => d.child(div().w(28).child(this.track(t, x, 2, 0)))));
+          .child(div().font_family(MONO()).text_size(10.5).font_semibold().text_color(x.old ? t.dim : x.spend ? t.foreground : levelColor(x.level, t)).child(x.spend ? grokMoney(x.cost) : x.reset ? "—" : `${x.pct}%`)))
+        .when(!x.reset && !x.spend, (d) => d.child(div().w(28).child(this.track(t, x, 2, 0)))));
     }
     return el;
   }
