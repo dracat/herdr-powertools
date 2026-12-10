@@ -298,16 +298,18 @@ export function widgetRows(claude, codex, now, copilot = null, agy = null) {
   return rows;
 }
 
-// Hover previews any row. The default forecast only considers rows with quota left.
+// Hover previews any row. The default forecast only considers rows with quota left; spend-only
+// rows (Grok) never displace a quota forecast or count toward "both/all will last".
 export function widgetForecast(rows, hoveredAgent) {
   const hovered = rows.find((r) => r.agent === hoveredAgent);
   if (hovered) return hovered;
-  if (rows.length >= 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
-    return { agent: null, level: "ok", words: rows.length === 2 ? "both will last" : "all will last" };
+  const limited = rows.filter((r) => !r.spend);
+  if (limited.length >= 2 && limited.every((r) => !r.old && r.level === "ok" && !r.rate)) {
+    return { agent: null, level: "ok", words: limited.length === 2 ? "both will last" : "all will last" };
   }
-  const remaining = rows.filter((r) => !r.reset && r.level !== "out");
+  const remaining = rows.filter((r) => !r.reset && r.level !== "out" && !r.spend);
   return remaining.sort((a, b) => Number(a.old) - Number(b.old) || a.order - b.order)[0]
-    ?? rows.find((r) => r.reset) ?? null;
+    ?? rows.find((r) => r.reset) ?? rows.find((r) => r.spend) ?? null;
 }
 
 // Theme color of a level.

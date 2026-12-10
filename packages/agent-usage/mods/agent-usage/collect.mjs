@@ -1,5 +1,5 @@
-// collect.mjs: token usage of Claude Code, Codex, GitHub Copilot CLI and Antigravity CLI on this
-// machine, as one JSON document.
+// collect.mjs: token usage of Claude Code, Codex, GitHub Copilot CLI, Antigravity CLI and Grok CLI
+// on this machine, as one JSON document.
 //
 //   node collect.mjs [flags]
 //   node --input-type=module -e "$(cat collect.mjs)" -- [flags]
@@ -11,13 +11,14 @@
 //   --no-rg         don't use ripgrep even when it is on PATH
 //   --now <ms>      the time to count days from (tests)
 //   --no-devcontainers  skip Docker and show only host usage, without removing container history
-//   --no-claude, --no-codex, --no-copilot, --no-agy  don't read that agent's files, and leave its
+//   --no-claude, --no-codex, --no-copilot, --no-agy, --no-grok  don't read that agent's files, and leave its
 //                   history, limits and models out of the answer (kept on disk)
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
 //   --limits        only Claude's limits (the statusline's file and limits.json) and Copilot's
 //                   (its user cache): the sidebar widget's poll, which must cost no more than that
 //   --agy-limits    only Agy's limits (`agy usage --json` and limits.json): the sidebar's 5-min poll
+//   --grok-today    only Grok's spend for the local day (sessions touched in the last 36 hours)
 //
 // Environment:
 //   COPILOT_HOME        where Copilot CLI keeps its files (default <home>/.copilot), when --home
@@ -31,6 +32,7 @@
 //                       For the tests, whose stand-in for docker is a script: Windows starts no
 //                       script by its name. Unset or empty: `docker`, from PATH.
 //   HERDR_USAGE_AGY     the command run in place of `agy`, as a JSON array of strings (for tests).
+//   HERDR_USAGE_GROK    the command run in place of `grok`, as a JSON array of strings (for tests).
 //
 // Node >= 18, no dependencies. Prints one JSON document on stdout; errors go to
 // stderr with exit code 1. Missing sources are empty parts, never errors.
@@ -172,12 +174,12 @@ const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type"
 const COPILOT_NEEDLES = ['"type":"assistant.message"', '"type":"session.model_change"', '"type":"session.shutdown"', '"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
 const NEEDLES = { claude: CLAUDE_NEEDLES, codex: CODEX_NEEDLES, copilot: COPILOT_NEEDLES };
 const AGENTS = Object.keys(NEEDLES);
-const ALL_AGENTS = [...AGENTS, 'agy'];
+const ALL_AGENTS = [...AGENTS, 'agy', 'grok'];
 
 // ---------------------------------------------------------------- arguments
 
 function parseArgs(argv) {
-  const o = { home: null, state: undefined, rg: true, now: null, pretty: false, help: false, limits: false, agyLimits: false, devcontainers: true, dockerTimeout: 3000, off: [] };
+  const o = { home: null, state: undefined, rg: true, now: null, pretty: false, help: false, limits: false, agyLimits: false, grokToday: false, devcontainers: true, dockerTimeout: 3000, off: [] };
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i];
     let inline = null;
@@ -199,6 +201,7 @@ function parseArgs(argv) {
     else if (a === '--pretty') o.pretty = true;
     else if (a === '--limits') o.limits = true;
     else if (a === '--agy-limits') o.agyLimits = true;
+    else if (a === '--grok-today') o.grokToday = true;
     else if (a === '--help' || a === '-h') o.help = true;
     else throw new Error(`unknown flag ${argv[i]}`);
   }
@@ -2483,6 +2486,206 @@ async function collectAgy(home, now) {
   };
 }
 
+// ---------------------------------------------------------------- Grok
+//
+// `grok usage <session-id>` is the supported reading (session files are not a ledger). With no
+// session id this route cannot show the plan limit, so Grok has tokens and cost and no weekly
+// percent. Each turn's tokens are that turn's own: they sum to the session. costUsdTicks is
+// 1e10 per dollar. A missing `~/.grok` is an empty part, never an error.
+
+const GROK_POOL = 8;
+const GROK_TICKS = 1e10;
+const GROK_USAGE_MS = 8000;
+
+function grokNum(x) { return typeof x === 'number' && Number.isFinite(x) ? x : 0; }
+
+function grokCommand(home) {
+  const v = process.env.HERDR_USAGE_GROK;
+  if (v) {
+    let a;
+    try { a = JSON.parse(v); } catch {}
+    if (Array.isArray(a) && a.length && a.every((x) => typeof x === 'string' && x)) return a;
+    return null;
+  }
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  for (const ext of exts) {
+    const p = path.join(home, '.grok', 'bin', 'grok' + ext);
+    if (exists(p)) return [p];
+  }
+  return null;
+}
+
+function grokUsage(cmd, id) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn(cmd[0], [...cmd.slice(1), 'usage', id], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch { resolve(null); return; }
+    const chunks = [];
+    let n = 0;
+    const killer = setTimeout(() => { try { child.kill(); } catch {} resolve(null); }, GROK_USAGE_MS);
+    child.stdout.on('data', (b) => { n += b.length; if (n < 8 << 20) chunks.push(b); });
+    child.on('error', () => { clearTimeout(killer); resolve(null); });
+    child.on('close', (code) => {
+      clearTimeout(killer);
+      if (code !== 0) { resolve(null); return; }
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch { resolve(null); }
+    });
+  });
+}
+
+// One turn, split by model when the CLI gives a breakdown. `in` is uncached input.
+function grokParts(turn, fallbackModel) {
+  const models = turn.modelUsage && typeof turn.modelUsage === 'object' ? Object.entries(turn.modelUsage) : [];
+  const parts = models.length ? models : [[turn.primaryModelId || fallbackModel || 'grok', turn]];
+  const out = [];
+  for (const [model, u] of parts) {
+    if (!u || typeof u !== 'object') continue;
+    const input = grokNum(u.inputTokens);
+    const cr = grokNum(u.cachedReadTokens);
+    const cw = grokNum(u.cacheCreationTokens);
+    const outTok = grokNum(u.outputTokens);
+    const uncached = Math.max(0, input - cr - cw);
+    const tok = uncached + outTok + cr + cw;
+    out.push({
+      model: typeof model === 'string' && model ? model : 'grok',
+      in: uncached, out: outTok, cr, cw,
+      n: grokNum(u.modelCalls) || (tok > 0 ? 1 : 0),
+      cost: typeof u.costUsdTicks === 'number' && Number.isFinite(u.costUsdTicks) ? u.costUsdTicks / GROK_TICKS : null,
+    });
+  }
+  return out;
+}
+
+async function collectGrok(home, now, opt = {}) {
+  const empty = { rows: [], sessions: [], top: [], recent: [], punch: [], punchDays: 0, files: 0, today: { cost: 0, tok: 0, n: 0 } };
+  const root = path.join(home, '.grok', 'sessions');
+  const cmd = grokCommand(home);
+  if (!isDir(root) || !cmd) return empty;
+  const since = opt.since ?? null;
+  const metas = [];
+  let projects;
+  try { projects = fs.readdirSync(root, { withFileTypes: true }); } catch { return empty; }
+  for (const ent of projects) {
+    if (!ent.isDirectory()) continue;
+    let project = ent.name;
+    try { project = decodeURIComponent(ent.name); } catch {}
+    const pdir = path.join(root, ent.name);
+    let ids;
+    try { ids = fs.readdirSync(pdir, { withFileTypes: true }); } catch { continue; }
+    for (const id of ids) {
+      if (!id.isDirectory() || !/^[A-Za-z0-9._-]+$/.test(id.name) || id.name.startsWith('-')) continue;
+      const summary = path.join(pdir, id.name, 'summary.json');
+      let st;
+      try { st = fs.statSync(summary); } catch { continue; }
+      if (since !== null && st.mtimeMs < since) continue;
+      const s = readJson(summary);
+      let title = null, model = null;
+      if (s && typeof s === 'object') {
+        if (typeof s.generated_title === 'string' && s.generated_title.trim()) title = s.generated_title.trim().slice(0, 200);
+        if (typeof s.current_model_id === 'string' && s.current_model_id) model = s.current_model_id;
+      }
+      metas.push({ id: id.name, project, title, model });
+    }
+  }
+  const usages = new Array(metas.length);
+  let cursor = 0;
+  const workers = Math.min(GROK_POOL, metas.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    for (;;) {
+      const i = cursor++;
+      if (i >= metas.length) return;
+      usages[i] = await grokUsage(cmd, metas[i].id);
+    }
+  }));
+
+  const wt = herdrWorktrees(home);
+  const mapProject = projectMapper(metas.map((m) => ({ path: m.project, where: 'host' })), wt);
+  const today = localParts(now).d;
+  const hourlyFrom = dayShift(today, -(HOURLY_DAYS - 1));
+  const punchFrom = dayShift(today, -PUNCH_DAYS);
+  const topFrom = now - TOP_DAYS * 86400000;
+  const rows = new Map(), sessIds = new Map(), tops = new Map(), recent = new Map(), punch = new Map();
+  let firstDay = null;
+  const todaySum = { cost: 0, tok: 0, n: 0 };
+  for (let i = 0; i < metas.length; i++) {
+    const meta = metas[i];
+    const project = mapProject(meta.project);
+    const usage = usages[i];
+    const turns = usage && Array.isArray(usage.turns) ? usage.turns : [];
+    for (const turn of turns) {
+      const ts = Date.parse(turn && turn.endedAt);
+      if (!Number.isFinite(ts)) continue;
+      const { d, h, dow } = localParts(ts);
+      for (const part of grokParts(turn, meta.model)) {
+        const tok = tokSum(part);
+        if (d === today && ts <= now + 60000) {
+          todaySum.tok += tok; todaySum.n += part.n;
+          if (part.cost !== null) todaySum.cost += part.cost;
+        }
+        if (ts > now - RECENT_MS && ts <= now + RECENT_SHORT_MS) {
+          const rk = JSON.stringify([project, part.model]);
+          let x = recent.get(rk);
+          if (!x) x = recent.set(rk, { agent: 'grok', where: 'host', box: null, project, model: part.model, cost15: 0, cost60: 0, n15: 0, n60: 0, tok60: 0, last: 0 }).get(rk);
+          x.n60 += part.n; x.tok60 += tok;
+          if (part.cost !== null) x.cost60 += part.cost;
+          if (ts > now - RECENT_SHORT_MS) { x.n15 += part.n; if (part.cost !== null) x.cost15 += part.cost; }
+          if (part.n > 0 && ts > x.last) x.last = ts;
+        }
+        if (firstDay === null || d < firstDay) firstDay = d;
+        if (d >= punchFrom && d <= today) {
+          const pk = dow * 24 + h;
+          let p = punch.get(pk);
+          if (!p) { p = { dow, h, cost: 0, n: 0 }; punch.set(pk, p); }
+          p.n += part.n;
+          if (part.cost !== null) p.cost += part.cost;
+        }
+        const r = { d, h: d >= hourlyFrom ? h : null, agent: 'grok', where: 'host', box: null, project, model: part.model, sub: false };
+        const rk = rowKey(r, true);
+        let row = rows.get(rk);
+        if (!row) { row = { ...r, n: 0, in: 0, out: 0, cr: 0, cw: 0, cost: null }; rows.set(rk, row); }
+        row.n += part.n; row.in += part.in; row.out += part.out; row.cr += part.cr; row.cw += part.cw;
+        if (part.cost !== null) row.cost = (row.cost ?? 0) + part.cost;
+        const sk = sessKey(r);
+        let sr = sessIds.get(sk);
+        if (!sr) { sr = { d, agent: 'grok', where: 'host', box: null, project, ids: new Set() }; sessIds.set(sk, sr); }
+        sr.ids.add(meta.id);
+        if (ts >= topFrom && ts <= now + 60000) {
+          let top = tops.get(meta.id);
+          if (!top) {
+            top = { agent: 'grok', sessionId: meta.id, project, where: 'host', box: null, title: meta.title, first: ts, last: ts, n: 0, tok: 0, cost: null, est: false, sub: 0, use: new Map() };
+            tops.set(meta.id, top);
+          }
+          top.n += part.n; top.tok += tok;
+          if (ts < top.first) top.first = ts;
+          if (ts > top.last) top.last = ts;
+          if (part.cost !== null) top.cost = (top.cost ?? 0) + part.cost;
+          if (!top.title && meta.title) top.title = meta.title;
+          used(top.use, part, part.cost);
+        }
+      }
+    }
+  }
+  let punchDays = 0;
+  if (firstDay !== null) for (let d = firstDay < punchFrom ? punchFrom : firstDay; d <= today; d = dayShift(d, 1)) punchDays++;
+  const roundRow = (r) => ({ ...r, cost: r.cost === null ? null : round6(r.cost) });
+  const topOut = [...tops.values()].map(({ use, ...t }) => {
+    let model = null, most = -1;
+    for (const [mk, u] of [...use].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (u[0] > most) { most = u[0]; model = mk; }
+    return { ...t, model, cost: t.cost === null ? null : round6(t.cost), models: useOut(use) };
+  });
+  return {
+    rows: [...rows.values()].map(roundRow),
+    sessions: [...sessIds.values()].map(({ ids, ...r }) => ({ ...r, n: ids.size })),
+    top: topOut,
+    recent: [...recent.values()].filter((x) => x.n60 > 0).map((x) => ({ ...x, cost15: round6(x.cost15), cost60: round6(x.cost60) })),
+    punch: [...punch.values()].filter((p) => p.n > 0).map((p) => ({ ...p, cost: round6(p.cost) })),
+    punchDays,
+    files: metas.length,
+    today: { cost: todaySum.cost, tok: todaySum.tok, n: todaySum.n },
+  };
+}
+
 function mergeExtra(res, extra) {
   if (!extra || !extra.files) return res;
   const punch = new Map(res.punch.map((p) => [p.dow * 24 + p.h, { ...p }]));
@@ -2514,7 +2717,7 @@ function cmp(a, b) {
   return 0;
 }
 
-const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-agy] [--docker-timeout <ms>] [--pretty] [--limits] [--agy-limits]\n`;
+const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-agy] [--no-grok] [--docker-timeout <ms>] [--pretty] [--limits] [--agy-limits] [--grok-today]\n`;
 
 async function main(argv) {
   const t0 = Date.now();
@@ -2568,8 +2771,15 @@ async function main(argv) {
     return;
   }
 
+  if (opt.grokToday) {
+    const g = on('grok') ? await collectGrok(home, now, { since: now - 36 * 3600000 }) : { today: { cost: 0, tok: 0, n: 0 } };
+    process.stdout.write(JSON.stringify({ at: now, cost: round6(g.today.cost), tok: g.today.tok, n: g.today.n }) + '\n');
+    return;
+  }
+
   const agyP = on('agy') ? collectAgy(home, now) : Promise.resolve({ rows: [], sessions: [], top: [], recent: [], punch: [], punchDays: 0, files: 0, bytes: 0 });
   const agyLimP = on('agy') ? agyLimits(home, now, customHome) : Promise.resolve(null);
+  const grokP = on('grok') ? collectGrok(home, now) : Promise.resolve({ rows: [], sessions: [], top: [], recent: [], punch: [], punchDays: 0, files: 0, today: { cost: 0, tok: 0, n: 0 } });
   const sources = findSources(home, !opt.home && process.env.COPILOT_HOME ? path.resolve(process.env.COPILOT_HOME) : path.join(home, '.copilot'), opt.off);
   const col = new Collector();
   const useRg = opt.rg && hasRg();
@@ -2607,9 +2817,9 @@ async function main(argv) {
     }
   }
 
-  const [agy, agyLim] = await Promise.all([agyP, agyLimP]);
-  const res = mergeExtra(finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
-    on('copilot') ? readCopilotCache(copilotCacheFile(home, !opt.home)) : []), agy);
+  const [agy, agyLim, grok] = await Promise.all([agyP, agyLimP, grokP]);
+  const res = mergeExtra(mergeExtra(finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
+    on('copilot') ? readCopilotCache(copilotCacheFile(home, !opt.home)) : []), agy), grok);
   const limits = on('claude') ? claudeLimits(home) : null;
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
@@ -2660,13 +2870,14 @@ async function main(argv) {
     took: {
       ms: Date.now() - t0,
       via: useRg ? 'rg' : 'node',
-      files: sources.reduce((a, s) => a + s.files.length, 0) + agy.files,
+      files: sources.reduce((a, s) => a + s.files.length, 0) + agy.files + grok.files,
       bytes: sources.reduce((a, s) => a + s.bytes, 0) + agy.bytes,
       lines: col.lines,
       bad: col.bad,
       sources: [
         ...sources.filter((s) => s.files.length).map((s) => ({ agent: s.agent, where: s.where, box: s.box, files: s.files.length, bytes: s.bytes, ...(s.via ? { via: s.via } : {}) })),
         ...(agy.files ? [{ agent: 'agy', where: 'host', box: null, files: agy.files, bytes: agy.bytes, via: 'brain' }] : []),
+        ...(grok.files ? [{ agent: 'grok', where: 'host', box: null, files: grok.files, via: 'grok usage' }] : []),
         ...(dk?.entries ?? []),
       ],
       // "ok", "absent" (no docker on PATH), "timeout", or the first line of docker's error

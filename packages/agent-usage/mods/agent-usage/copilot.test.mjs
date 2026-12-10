@@ -115,7 +115,7 @@ const fx = makeHome();
 const doc = run(fx.home, ['--no-state', '--no-devcontainers']);
 const cop = (d = doc) => pick(d.rows, { agent: 'copilot' });
 
-test('the collector stays bounded; main.js uses runRemote() past 100 KB', () => {
+test('the collector stays under 200 KB: past 100 KB main.js copies it via remote-run.js', () => {
   assert.ok(fs.statSync(SCRIPT).size < 200 * 1024, `collect.mjs is ${fs.statSync(SCRIPT).size} bytes`);
 });
 
@@ -794,8 +794,8 @@ test('the widget: Copilot\'s reading from the limits step, its row, old after 6 
   assert.deepEqual(widgetRows(claude, codex, NOW), widgetRows(claude, codex, NOW, null));
 });
 
-test('usage-agents.js: Claude, Codex, Copilot, Agy, each on unless its switch is false', () => {
-  assert.deepEqual(AGENT_IDS, ['claude', 'codex', 'copilot', 'agy']);
+test('usage-agents.js: Claude, Codex, Copilot, Agy, Grok, each on unless its switch is false', () => {
+  assert.deepEqual(AGENT_IDS, ['claude', 'codex', 'copilot', 'agy', 'grok']);
   for (const a of AGENTS) for (const k of ['id', 'name', 'long', 'icon', 'files', 'limit', 'window', 'cost']) assert.ok(a[k], `${a.id} ${k}`);
   const store = { [agentKey('codex')]: false, [agentKey('claude')]: true };
   const shared = (k) => store[k];
@@ -803,5 +803,6 @@ test('usage-agents.js: Claude, Codex, Copilot, Agy, each on unless its switch is
   assert.equal(agentOn(shared, 'codex'), false);
   assert.equal(agentOn(shared, 'copilot'), true);
   assert.equal(agentOn(shared, 'agy'), true);
-  assert.deepEqual(agentsOn(shared), ['claude', 'copilot', 'agy']);
+  assert.equal(agentOn(shared, 'grok'), true);
+  assert.deepEqual(agentsOn(shared), ['claude', 'copilot', 'agy', 'grok']);
 });
