@@ -431,6 +431,7 @@ export default class Usage extends View {
       if (on.includes("claude")) weeks.claude = weekView(data, now, "claude");
       if (data.codex) weeks.codex = weekView(data, now, "codex");
       if (data.copilot) weeks.copilot = weekView(data, now, "copilot");
+      if (data.grok) weeks.grok = weekView(data, now, "grok");
       await cx.sleep(0);
       const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, windowOf(w), now) })));
       const claims = [];
@@ -446,7 +447,8 @@ export default class Usage extends View {
       const used = new Set(claims);
       for (const w of Object.values(weeks)) { for (const k of w.top) used.add(k); for (const [k] of w.pts ?? []) used.add(k); }
       for (const r of Object.values(ranges)) { for (const p of r.projects) used.add(p.key); for (const s of r.biggest) used.add(s.p); }
-      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, weeks.copilot ? ["claude", "codex", "copilot"] : undefined) : null;
+      const burnAgents = ["claude", "codex", ...(weeks.copilot ? ["copilot"] : []), ...(weeks.grok ? ["grok"] : [])];
+      const burn = data.hasRecent ? burning(data.recent, BURNING_MOST, burnAgents.length > 2 ? burnAgents : undefined) : null;
       for (const b of Object.values(burn ?? {})) for (const x of b.rows) used.add(x.p);
       const projects = {};
       for (const k of used) if (data.projects[k]) projects[k] = data.projects[k];
@@ -454,22 +456,12 @@ export default class Usage extends View {
       // opened, in ms. Only read by people.
       const took = { run: tRun - t0, parse: tParse - tRun, reduce: tReduce - tParse, rows: data.rows.length, render: this.drawMost };
       const lx = data.codex;
-      let grok = null;
-      if (on.includes("grok")) {
-        const today = shiftDay(now, 0);
-        let cost = 0, tok = 0;
-        for (const r of data.rows) {
-          if (r.a !== "grok" || r.day !== today) continue;
-          cost += r.cost;
-          tok += r.T;
-        }
-        grok = { at: now, cost: Math.round(cost * 1e6) / 1e6, tok };
-      }
+      const lg = data.grok;
       // `agents`: the agents that were on (usage-agents.js), so the next open shows no other's.
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, agents: on, rules: rulesSig(rules, prices), weeks, claims,
         codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
-        ...(grok ? { grok } : {}),
+        ...(lg ? { grok: { at: lg.at, plan: lg.plan ?? null } } : {}),
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
       };
@@ -738,7 +730,7 @@ export default class Usage extends View {
       const b = limitBlock(w.pct, w.end, windowOf(w), now);
       if (!b) continue;
       verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
-      const pl = agent === "codex" ? plan(lx?.plan) : agent === "copilot" && w.entitlement ? charge(w.entitlement, w.tb) : null;
+      const pl = agent === "codex" ? plan(lx?.plan) : agent === "copilot" && w.entitlement ? charge(w.entitlement, w.tb) : agent === "grok" ? (s?.grok?.plan ?? null) : null;
       rulers.push({ id: `${agent}-week`, agent, week: true, name: windowName(agent, w), plan: pl, block: b, view: w });
     }
     // Free balances describe account usage across clients, independently of CLI session costs.
@@ -1867,7 +1859,7 @@ export default class Usage extends View {
   // The weekly limits with earlier weeks: [agent, weeks].
   // The earlier weeks, by agent; and Copilot's earlier months, a row of their own.
   earlierGroups() {
-    return ["claude", "codex"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
+    return ["claude", "codex", "grok"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
   }
   earlierMonths() {
     const e = this.snap?.weeks?.copilot?.earlier ?? [];
@@ -2102,7 +2094,7 @@ export default class Usage extends View {
     const matching = this.snap && (this.snap.agents ?? AGENT_IDS).join() === enabled.join();
     if (!matching && (this.snap || shared(DASHBOARD_LIMITS))) {
       const limits = shared(DASHBOARD_LIMITS) ?? {};
-      const rows = widgetRows(limits.claude, limits.codex, Date.now(), limits.copilot);
+      const rows = widgetRows(limits.claude, limits.codex, Date.now(), limits.copilot, limits.grok);
       const list = v_flex().px(PAD).py(10);
       for (const row of rows) if (enabled.includes(row.agent)) {
         list.child(this.quotaRow(t, row.agent, row.reset ? row.words : `${row.pct}%`));

@@ -23,7 +23,7 @@ export const AGENTS = [
   { id: "copilot", name: "Copilot", long: "GitHub Copilot CLI", icon: "icons/copilot.svg", tint: true, files: "~/.copilot/session-state",
     limit: "the quota in its user cache", window: "month", cost: "requests" },
   { id: "grok", name: "Grok", long: "Grok CLI", icon: "icons/grok.svg", tint: true, files: "~/.grok/sessions",
-    limit: "today's spend from grok usage (no plan percentage)", window: "day", cost: "usd" },
+    limit: "weekly credit usage from ~/.grok/logs/unified.jsonl", window: "week", cost: "usd" },
 ];
 
 export const AGENT_IDS = AGENTS.map((a) => a.id);

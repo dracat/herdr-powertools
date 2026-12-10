@@ -15,8 +15,9 @@
 //                   history, limits and models out of the answer (kept on disk)
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
-//   --limits        only Claude's limits (the statusline's file and limits.json) and Copilot's
-//                   (its user cache): the sidebar widget's poll, which must cost no more than that
+//   --limits        only Claude's limits (the statusline's file and limits.json), Copilot's
+//                   (its user cache) and Grok's (~/.grok/logs/unified.jsonl): the sidebar widget's
+//                   poll, which must cost no more than that
 //   --grok-today    only Grok's spend for the local day (sessions touched in the last 36 hours)
 //
 // Environment:
@@ -2013,7 +2014,7 @@ function claudeWeek(l, limits) {
   return { key, changed };
 }
 
-const limitsState = (l) => ({ v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {} });
+const limitsState = (l) => ({ v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {}, ...(l.grokWeeks && Object.keys(l.grokWeeks).length ? { grokWeeks: l.grokWeeks } : {}) });
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
@@ -2099,7 +2100,7 @@ function remapHistory(h, res) {
 const bigger = (a, b) => a.n > b.n || (a.n === b.n && a.in + a.out + a.cr + a.cw > b.in + b.out + b.cr + b.cw);
 
 // Merges settled days into history and returns rows and sessions to show.
-function history(stateDir, res, limits, codex, now, copilot = null) {
+function history(stateDir, res, limits, codex, now, copilot = null, grokLim = null) {
   const settled = dayShift(res.today, -SETTLED_DAYS);
   const daily = new Map();
   for (const r of res.rows) {
@@ -2164,7 +2165,27 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
       if (r.changed) lchanged = true;
     }
     l.codexWeeks = xweeks;
-    if (lchanged || ((key !== null || xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+    let gkey = null;
+    if (grokLim && (grokLim.limits || grokLim.windows?.length)) {
+      const gweeks = l.grokWeeks && typeof l.grokWeeks === 'object' ? l.grokWeeks : {};
+      let gnow = null;
+      for (const win of grokLim.windows || []) {
+        const k = Object.keys(gweeks).find((x) => Math.abs(Number(x) - win.resets) <= CODEX_JITTER_MS) ?? String(win.resets);
+        const old = pairs(gweeks[k]);
+        const merged = win.current ? codexTrail([...old, ...win.points], now)
+          : codexTrail([...old, ...win.trail]);
+        if (JSON.stringify(merged.trail) !== JSON.stringify(gweeks[k])) { gweeks[k] = merged.trail; lchanged = true; }
+        if (win.current) { gkey = k; gnow = merged; }
+      }
+      const gkeys = Object.keys(gweeks).sort((a, b) => Number(a) - Number(b));
+      while (gkeys.length > TRAIL_WEEKS) { delete gweeks[gkeys.shift()]; lchanged = true; }
+      if (grokLim.limits) {
+        if (grokLim.limits.week && gnow) Object.assign(grokLim.limits.week, gnow);
+        grokLim.limits.weeks = earlierWeeks(gweeks, gkey);
+      }
+      l.grokWeeks = gweeks;
+    }
+    if (lchanged || ((key !== null || xkey !== null || gkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
 
     // Copilot: each month's trail, by its reset, in copilot.json.
     // Read whenever Copilot is on: a month with no finite reading (an unlimited plan) still shows
@@ -2201,16 +2222,122 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
 
 // ---------------------------------------------------------------- Grok
 //
-// `grok usage <session-id>` is the supported reading (session files are not a ledger). With no
-// session id this route cannot show the plan limit, so Grok has tokens and cost and no weekly
-// percent. Each turn's tokens are that turn's own: they sum to the session. costUsdTicks is
-// 1e10 per dollar. A missing `~/.grok` is an empty part, never an error.
+// `grok usage <session-id>` is the supported reading for per-turn tokens and cost (session files
+// are not a ledger). costUsdTicks is 1e10 per dollar. Weekly plan usage percentage and period
+// reset come locally from `~/.grok/logs/unified.jsonl` (`billing: fetched credits config` and
+// `402` balance-exhausted events), with zero network requests. A missing `~/.grok` is an empty
+// part, never an error.
 
 const GROK_POOL = 8;
 const GROK_TICKS = 1e10;
 const GROK_USAGE_MS = 8000;
+const GROK_LOG_NEEDLES = [Buffer.from('"billing: fetched credits config"'), Buffer.from('balance exhausted')];
 
 function grokNum(x) { return typeof x === 'number' && Number.isFinite(x) ? x : 0; }
+
+// Weekly credit usage from ~/.grok/logs/unified*.jsonl: `billing: fetched credits config` gives
+// creditUsagePercent and currentPeriod.{start,end}, and a 402 "balance exhausted" event inside a
+// known period records 100%. → { limits, windows }
+function grokLimits(home, now) {
+  const empty = { limits: null, windows: [] };
+  const logDir = path.join(home, '.grok', 'logs');
+  if (!isDir(logDir)) return empty;
+  let entries;
+  try { entries = fs.readdirSync(logDir, { withFileTypes: true }); } catch { return empty; }
+  const files = entries
+    .filter((e) => e.isFile() && /^unified.*\.jsonl$/.test(e.name))
+    .map((e) => path.join(logDir, e.name))
+    .sort((a, b) => (a === path.join(logDir, 'unified.jsonl') ? 1 : b === path.join(logDir, 'unified.jsonl') ? -1 : a < b ? -1 : 1));
+  if (!files.length) return empty;
+
+  const windows = [];
+  const exhausted = [];
+  let plan = null, pricedPlan = null, newestAt = 0;
+
+  const findWin = (resets) => windows.find((w) => Math.abs(w.resets - resets) <= CODEX_JITTER_MS);
+
+  for (const file of files) {
+    scanFile(file, GROK_LOG_NEEDLES, (line) => {
+      let o;
+      try { o = JSON.parse(line); } catch { return; }
+      const ts = Date.parse(o?.ts);
+      if (!Number.isFinite(ts)) return;
+      if (o.msg === 'billing: fetched credits config') {
+        const c = o.ctx?.config;
+        if (!c || typeof c !== 'object') return;
+        const p = c.currentPeriod && typeof c.currentPeriod === 'object' ? c.currentPeriod : null;
+        if (p?.type && p.type !== 'USAGE_PERIOD_TYPE_WEEKLY') return;
+        const resets = Date.parse(p?.end || c.billingPeriodEnd);
+        if (!Number.isFinite(resets)) return;
+        const startRaw = Date.parse(p?.start || c.billingPeriodStart);
+        const start = Number.isFinite(startRaw) ? startRaw : resets - 7 * 86400000;
+        let win = findWin(resets);
+        if (!win) { win = { resets, start, points: [], at: 0 }; windows.push(win); }
+        else if (start < win.start) win.start = start;
+        const tier = typeof o.ctx?.subscriptionTier === 'string' && o.ctx.subscriptionTier ? o.ctx.subscriptionTier : null;
+        if (tier) plan = tier;
+        const pct = typeof c.creditUsagePercent === 'number' && Number.isFinite(c.creditUsagePercent)
+          ? Math.max(0, Math.min(100, c.creditUsagePercent)) : null;
+        if (pct !== null) {
+          win.points.push([ts, pct]);
+          if (ts > win.at) win.at = ts;
+          if (ts > newestAt) newestAt = ts;
+          if (tier) pricedPlan = tier;
+        }
+      } else if (o.ctx?.status_code === 402 || /balance exhausted/i.test(String(o.ctx?.message ?? o.ctx?.error ?? ''))) {
+        exhausted.push(ts);
+      }
+    });
+  }
+
+  for (const ts of exhausted) {
+    const win = windows.find((w) => ts >= w.start - CODEX_JITTER_MS && ts <= w.resets);
+    if (!win) continue;
+    win.points.push([ts, 100]);
+    if (ts > win.at) win.at = ts;
+    if (ts > newestAt) newestAt = ts;
+  }
+
+  const active = windows.filter((w) => w.points.length > 0);
+  if (!active.length) return empty;
+  for (const win of active) {
+    win.points.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    Object.assign(win, codexTrail(win.points, now));
+  }
+  active.sort((a, b) => a.resets - b.resets);
+  const current = active.filter((w) => w.resets > now).at(-1) ?? active.at(-1);
+  current.current = true;
+  const at = current.at || newestAt || now;
+  const limits = {
+    at,
+    plan: pricedPlan ?? plan ?? null,
+    week: { pct: current.pct, resets: current.resets, trail: current.trail, restarts: current.restarts, samples: current.samples },
+    weeks: earlierWeeks(Object.fromEntries(active.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), String(current.resets)),
+  };
+  return { limits, windows: active };
+}
+
+// Read-only Grok limit reading for `--limits` (merges saved grokWeeks in limits.json, never writes).
+function grokReading(home, now, stateDir) {
+  const { limits, windows } = grokLimits(home, now);
+  if (!limits) return null;
+  if (stateDir) {
+    const lfile = path.join(stateDir, 'limits.json');
+    const l = exists(lfile) ? readJson(lfile) : null;
+    const gweeks = l?.v === STATE_V && l.grokWeeks && typeof l.grokWeeks === 'object' ? { ...l.grokWeeks } : null;
+    if (gweeks) {
+      const current = windows.find((w) => w.current);
+      if (current) {
+        const k = Object.keys(gweeks).find((x) => Math.abs(Number(x) - current.resets) <= CODEX_JITTER_MS) ?? String(current.resets);
+        const merged = codexTrail([...pairs(gweeks[k]), ...current.points], now);
+        Object.assign(limits.week, merged);
+        gweeks[k] = merged.trail;
+        limits.weeks = earlierWeeks(gweeks, k);
+      }
+    }
+  }
+  return limits;
+}
 
 function grokCommand(home) {
   const v = process.env.HERDR_USAGE_GROK;
@@ -2460,7 +2587,8 @@ async function main(argv) {
     }
     if (limits) delete limits.obs;
     const copilot = on('copilot') ? copilotReading(readCopilotCache(copilotCacheFile(home, !opt.home)), now, stateDir) : null;
-    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits, copilot } }, null, opt.pretty ? 1 : 0) + '\n');
+    const grok = on('grok') ? grokReading(home, now, stateDir) : null;
+    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits, copilot, ...(grok ? { grok } : {}) } }, null, opt.pretty ? 1 : 0) + '\n');
     return;
   }
 
@@ -2514,6 +2642,7 @@ async function main(argv) {
   const limits = on('claude') ? claudeLimits(home) : null;
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
+  const grokLim = on('grok') ? grokLimits(home, now) : { limits: null, windows: [] };
   // Copilot on with no reading at all: an empty one, so history() still gives its earlier months;
   // left out again when there are none.
   let copilot = res.copilotLimits ?? (on('copilot') && stateDir ? { at: null, entitlement: null, unlimited: false, month: null, months: [] } : null);
@@ -2522,7 +2651,7 @@ async function main(argv) {
   let sessions = res.sessions;
   let seen = res.seen;
   if (stateDir) {
-    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now, copilot)); } catch (e) {
+    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now, copilot, grokLim)); } catch (e) {
       process.stderr.write(`collect: history not kept: ${e.message}\n`);
     }
     if (copilot && copilot.at === null && !copilot.months.length) copilot = null;
@@ -2574,7 +2703,7 @@ async function main(argv) {
       ...(dk ? { docker: dk.status, dockerMs: dk.ms } : {}),
       ...(res.evals ? { evals: res.evals } : {}),
     },
-    limits: { claude: limits, codex, ...(copilot ? { copilot } : {}) },
+    limits: { claude: limits, codex, ...(copilot ? { copilot } : {}), ...(grokLim.limits ? { grok: grokLim.limits } : {}) },
     rows,
     sessions,
     older,
