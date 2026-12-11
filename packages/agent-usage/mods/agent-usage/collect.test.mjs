@@ -314,7 +314,6 @@ function makeHome() {
 
 function argsFor(mode, home, extra) {
   const flags = ['--home', home, '--now', String(NOW), ...extra];
-  if (mode === 'eval') return ['--input-type=module', '-e', fs.readFileSync(SCRIPT, 'utf8'), '--', ...flags];
   return [SCRIPT, ...flags, ...(mode === 'norg' ? ['--no-rg'] : [])];
 }
 const envFor = (home, env) => ({ ...process.env, TZ, PATH: `${FAKE_BIN}${path.delimiter}${process.env.PATH}`, HERDR_USAGE_DOCKER: DOCKER, FAKE_DOCKER_ROOT: path.join(home, '.fake-docker'), ...env });
@@ -345,7 +344,7 @@ const base = run(fx.home, ['--no-state']);
 
 // ------------------------------------------------------------------ tests
 
-test('ripgrep, plain Node, no rg on PATH and the -e form give the same document', () => {
+test('ripgrep, plain Node and no rg on PATH give the same document', () => {
   const norg = run(fx.home, ['--no-state'], 'norg');
   // docker but no rg. Without the variable where a script on PATH can be started: `docker` from PATH.
   const nopath = run(fx.home, ['--no-state'], 'file', { PATH: FAKE_BIN, ...(WIN ? {} : { HERDR_USAGE_DOCKER: '' }) });
@@ -354,9 +353,6 @@ test('ripgrep, plain Node, no rg on PATH and the -e form give the same document'
   if (HAS_RG) assert.equal(base.took.via, 'rg');
   assert.deepEqual(stable(norg), stable(base));
   assert.deepEqual(stable(nopath), stable(base));
-  // The script's text is longer than a Windows command line may be: a Windows host runs it from a
-  // copy instead (remote-run.js).
-  if (!WIN) assert.deepEqual(stable(run(fx.home, ['--no-state'], 'eval')), stable(base));
 });
 
 test('document shape', () => {
@@ -990,7 +986,7 @@ test('docker absent, or not answering, leaves the host part as it was', () => {
   }
 });
 
-test('host-only collection skips Docker in both launch modes and preserves hidden container history', () => {
+test('host-only collection skips Docker and preserves hidden container history', () => {
   const h = makeHome();
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-state-'));
   const flags = ['--state', state, '--now', String(NOW + 14 * 86400000)];
@@ -1006,15 +1002,13 @@ test('host-only collection skips Docker in both launch modes and preserves hidde
   assert.equal(run(h.home, flags, 'file', down).took.docker, 'Cannot connect to the Docker daemon');
   dockerLog(h);
 
-  for (const mode of WIN ? ['file'] : ['file', 'eval']) { // no -e form on Windows: see the first test
-    const disabled = run(h.home, [...flags, '--no-devcontainers'], mode, down);
-    assert.deepEqual(dockerLog(h), []);
-    assert.ok(!('docker' in disabled.took));
-    for (const key of ['rows', 'sessions']) assert.deepEqual(disabled[key], pick(enabled[key], { where: 'host' }));
-    assert.ok(disabled.took.sources.every((s) => s.where === 'host'));
-    assert.equal(fs.readFileSync(history, 'utf8'), saved);
-    assert.equal(fs.readFileSync(cached, 'utf8'), cachedText);
-  }
+  const disabled = run(h.home, [...flags, '--no-devcontainers'], 'file', down);
+  assert.deepEqual(dockerLog(h), []);
+  assert.ok(!('docker' in disabled.took));
+  for (const key of ['rows', 'sessions']) assert.deepEqual(disabled[key], pick(enabled[key], { where: 'host' }));
+  assert.ok(disabled.took.sources.every((s) => s.where === 'host'));
+  assert.equal(fs.readFileSync(history, 'utf8'), saved);
+  assert.equal(fs.readFileSync(cached, 'utf8'), cachedText);
   const enabledAgain = run(h.home, flags);
   assert.deepEqual(enabledAgain.rows, enabled.rows);
   assert.deepEqual(enabledAgain.sessions, enabled.sessions);

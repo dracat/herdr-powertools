@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, utimesSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runRemote, remotePath, utf8Length, REMOTE_DIR } from "./remote-run.js";
+import { runRemote, remotePath, utf8Length, REMOTE_DIR, INLINE_SCRIPT_LIMIT, shouldRunRemote } from "./remote-run.js";
 
 const hasSh = spawnSync("sh", ["-c", "true"]).status === 0;
 const opts = { skip: hasSh ? false : "no sh here" };
@@ -32,6 +32,12 @@ function machine() {
 // A script that prints its arguments and TZ, with letters outside ASCII so bytes and characters differ.
 const script = (tag = "") => `// ${tag} é ü 😀 ${"x".repeat(300)}\nconsole.log(JSON.stringify({ args: process.argv.slice(2), tz: process.env.TZ ?? null }));\n`;
 const files = (m) => (existsSync(join(m.home, REMOTE_DIR)) ? readdirSync(join(m.home, REMOTE_DIR)).sort() : []);
+
+test("the inline route stays under the safe argument-size limit", () => {
+  assert.equal(shouldRunRemote("x".repeat(INLINE_SCRIPT_LIMIT), "linux"), false);
+  assert.equal(shouldRunRemote("x".repeat(INLINE_SCRIPT_LIMIT + 1), "linux"), true);
+  assert.equal(shouldRunRemote("", "windows"), true);
+});
 
 test("the first run copies the script in pieces and runs it; the next one runs the copy", opts, async () => {
   const m = machine();

@@ -10,6 +10,7 @@
 
 export const REMOTE_DIR = ".cache/herdr-agent-usage";
 export const REMOTE_CHUNK = 12_000;
+export const INLINE_SCRIPT_LIMIT = 100_000;
 // The exit code that says "no copy, or not a whole one": node itself doesn't use it.
 const MISSING = 97;
 // A copy no host has run for this many days is deleted, as is a `.part` left for an hour.
@@ -32,6 +33,10 @@ export function utf8Length(text) {
     else n += 3;
   }
   return n;
+}
+
+export function shouldRunRemote(text, platform) {
+  return platform === "windows" || utf8Length(text) > INLINE_SCRIPT_LIMIT;
 }
 
 export function remotePath(text) { return `${REMOTE_DIR}/collect-${fnv(text)}-${utf8Length(text)}.mjs`; }

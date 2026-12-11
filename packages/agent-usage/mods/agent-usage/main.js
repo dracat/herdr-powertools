@@ -44,14 +44,16 @@ import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, widgetRows, shortWhen as whenShort } from "./limits.js";
 import Glance, { agentIcon, publishLimits, DASHBOARD_LIMITS } from "./glance.js";
 import * as alias from "./alias.js";
-import { runRemote, utf8Length } from "./remote-run.js";
+import { runRemote, shouldRunRemote } from "./remote-run.js";
 import { RULES, PRICES, SEEN, cleanRules, cleanPrices, rulesSig, seen as seenList } from "./model-rules.js";
-import { AGENTS as AGENT_LIST, AGENT_IDS, agentsOn } from "./usage-agents.js";
+import { AGENTS as AGENT_LIST, AGENT_IDS, AGY_QUOTA_NETWORK, agentsOn } from "./usage-agents.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
 const SNAPSHOT_V = 6;
 const collectDevcontainers = () => shared("agent-usage.collectDevcontainers") !== false;
+const agyQuotaNetwork = () => shared(AGY_QUOTA_NETWORK) === true;
+const collectionSettings = agents => `${agents.join()}|agy-quota-network=${agyQuotaNetwork()}`;
 // Which models are other, and what they cost, by the person's say in Power Tools Settings
 // (model-rules.js).
 const modelRules = () => cleanRules(shared(RULES));
@@ -280,7 +282,7 @@ export default class Usage extends View {
     this.linkSig = null;
     this.paint = null;      // palette(): { key, colors }
     this.busy = false;
-    this.triedAgents = agentsOn(shared).join();
+    this.triedAgents = collectionSettings(agentsOn(shared));
     this.failed = null;
     this.hoverAt = null;    // a time on a chart, of hoverAgent's
     this.hoverAgent = null;
@@ -337,6 +339,7 @@ export default class Usage extends View {
       if (s?.v !== SNAPSHOT_V || !s.weeks || !s.ranges) return;
       this.folds = this.cleanFolds(s.folds);
       this.localTz = s.tz;
+      if (!agyQuotaNetwork()) s.weeks.agy = null;
       // Older snapshots include containers by default. Don't flash stale totals or warnings
       // from the other setting while the first collection runs.
       if ((s.collectDevcontainers !== false) !== collectDevcontainers()) return;
@@ -374,13 +377,16 @@ export default class Usage extends View {
     cx.notify();
     const t0 = Date.now();
     const on = agentsOn(shared);
-    this.triedAgents = on.join();
+    const settings = collectionSettings(on);
+    this.triedAgents = settings;
     try {
       const dir = HERE();
       const tz = this.localTz ?? null;
       const withDevcontainers = collectDevcontainers();
+      const withAgyQuotaNetwork = agyQuotaNetwork();
       const rules = modelRules(), prices = modelPrices();
-      const flags = [...(withDevcontainers ? [] : ["--no-devcontainers"]), ...AGENT_IDS.filter((a) => !on.includes(a)).map((a) => `--no-${a}`)];
+      const flags = [...(withDevcontainers ? [] : ["--no-devcontainers"]), ...AGENT_IDS.filter((a) => !on.includes(a)).map((a) => `--no-${a}`),
+        ...(withAgyQuotaNetwork ? ["--agy-quota-network"] : [])];
       const local = exec("node", [`${dir}/collect.mjs`, ...flags], { timeout: COLLECT_TIMEOUT })
         .then((r) => ({ machine: null, r }), (e) => ({ machine: null, error: String(e?.message ?? e) }));
       // The other machines' rows are given this Mac's time zone (TZ), so their days and hours
@@ -394,7 +400,7 @@ export default class Usage extends View {
           const text = await script;
           // On Windows (32k cmdline) or when collect.mjs exceeds Linux's safe single-argument size
           // (~100 KB), run from a cached copy on the remote machine (remote-run.js).
-          if (app()?.platform === "windows" || utf8Length(text) > 100_000) {
+          if (shouldRunRemote(text, app()?.platform)) {
             return { machine: m.name, r: await runRemote(exec, m.name, text, flags, { tz, timeout: COLLECT_TIMEOUT }) };
           }
           const args = ["--input-type=module", "-e", text, "--", ...flags];
@@ -404,7 +410,7 @@ export default class Usage extends View {
         } catch (e) { return { machine: m.name, error: String(e?.message ?? e) }; }
       });
       const answers = await Promise.all([local, ...remote]);
-      if (on.join() !== agentsOn(shared).join()) return;
+      if (settings !== collectionSettings(agentsOn(shared))) return;
       const tRun = Date.now();
       const docs = [];
       const status = [];
@@ -497,8 +503,9 @@ export default class Usage extends View {
     // A failed collection isn't tried again for the same rules, but a later change to them is.
     if (sig !== this.rulesSeen) { this.rulesSeen = sig; this.rulesTried = null; }
     const retryRules = this.snap && (this.snap.rules ?? "[]") !== sig && this.rulesTried !== sig;
-    if (this.busy || (!retryRules && this.triedAgents === enabled.join())) return;
-    this.triedAgents = enabled.join();
+    const settings = collectionSettings(enabled);
+    if (this.busy || (!retryRules && this.triedAgents === settings)) return;
+    this.triedAgents = settings;
     this.rulesTried = sig;
     cx.spawn(async (cx) => { await cx.sleep(0); await this.collect(cx); });
   }

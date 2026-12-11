@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { shouldRunRemote } from './remote-run.js';
 import { prepare, weekView, rangeView, burning, modelName, RANGES } from './reduce.js';
 import { widgetRows, widgetForecast, verdict, limitBlock } from './limits.js';
 import { pace, usableMsBetween, MONTH_MAX_DAYS, WEEK_MS, USABLE_DAY_MS } from './pace.js';
@@ -116,7 +117,9 @@ const doc = run(fx.home, ['--no-state', '--no-devcontainers']);
 const cop = (d = doc) => pick(d.rows, { agent: 'copilot' });
 
 test('the collector stays bounded; main.js uses runRemote() past 100 KB', () => {
-  assert.ok(fs.statSync(SCRIPT).size < 200 * 1024, `collect.mjs is ${fs.statSync(SCRIPT).size} bytes`);
+  const text = fs.readFileSync(SCRIPT, 'utf8');
+  assert.ok(Buffer.byteLength(text) < 200 * 1024, `collect.mjs is ${Buffer.byteLength(text)} bytes`);
+  assert.equal(shouldRunRemote(text, 'linux'), true);
 });
 
 test('legacy replies count live, then gain unambiguous shutdown metrics without duplicating usage records', () => {

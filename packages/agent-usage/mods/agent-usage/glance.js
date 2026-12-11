@@ -20,7 +20,7 @@ import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, exec, home, appHome, theme, settings, layout, run, checking, agents, shared, setShared, window as app } from "herdr";
 import { fromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
-import { AGENTS, agentsOn } from "./usage-agents.js";
+import { AGENTS, AGY_QUOTA_NETWORK, agentsOn } from "./usage-agents.js";
 import { WEEK_MS } from "./pace.js";
 import { sh } from "./sh.js";
 
@@ -34,6 +34,7 @@ const SIDE_ID = "usage-side", SIDE_H = 62, SIDE_H3 = 84, SIDE_H4 = 104;
 export const DASHBOARD_LIMITS = "agent-usage.limits";
 const TICK = 60_000;
 const CODEX_EVERY = 5 * 60_000;
+const agyQuotaNetwork = () => shared(AGY_QUOTA_NETWORK) === true;
 // The newest Codex session file of the last two day folders (<year>/<month>/<day>), and the last
 // lines of its tail with a reading (codexLast picks the newest that is no copy). The folder is the
 // script's argument, never part of its text.
@@ -111,10 +112,11 @@ export default class Glance {
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
     this.copilot = null;   // its month: the limits step's or the snapshot's, the newer
-    this.agy = null;       // Agy's limits: collect.mjs --agy-limits or the snapshot's
+    this.agy = null;       // Agy's limits: online only when explicitly enabled
     this.agyAt = 0;
     this.dashboardAt = 0;
     this.enabled = agentsOn(shared);
+    this.agyQuotaNetwork = agyQuotaNetwork();
     this.pollId = 0;
     this.refreshing = false;
     this.sig = null;
@@ -138,7 +140,8 @@ export default class Glance {
       this.codexAt = update.at;
     }
     if (update.copilot && (update.copilot.at ?? 0) >= (this.copilot?.at ?? 0)) this.copilot = update.copilot;
-    if (!this.agy || !update.agents || update.agents.includes("agy")) {
+    if (!agyQuotaNetwork()) this.agy = null;
+    else if (!this.agy || !update.agents || update.agents.includes("agy")) {
       if (update.agy && (update.agy.at ?? 0) >= (this.agy?.at ?? 0)) {
         this.agy = update.agy;
         this.agyAt = update.at;
@@ -160,13 +163,14 @@ export default class Glance {
       const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
       const checkAgy = forceCodex || now - this.agyAt >= CODEX_EVERY;
       const enabled = this.enabled;
+      const allowAgyQuotaNetwork = agyQuotaNetwork();
       const on = (id) => enabled.includes(id);
       const step = on("claude") || on("copilot") ? this.readLimits(on) : Promise.resolve(undefined);
       const [local, codex, copilot, agy] = await Promise.all([
         on("claude") ? step.then((l) => this.readClaude(l)) : null,
         !on("codex") ? null : checkCodex ? this.readCodex(id) : this.codex,
         on("copilot") ? step.then((l) => this.readCopilot(l)) : null,
-        !on("agy") ? null : checkAgy ? this.readAgy() : this.agy,
+        !on("agy") ? null : checkAgy ? this.readAgy(allowAgyQuotaNetwork) : this.agy,
       ]);
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
@@ -201,7 +205,8 @@ export default class Glance {
 
   updateShown(now) {
     const on = (id) => this.enabled.includes(id);
-    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") ? this.copilot : null, on("agy") ? this.agy : null);
+    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") ? this.copilot : null,
+      on("agy") && agyQuotaNetwork() ? this.agy : null);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -274,9 +279,10 @@ export default class Glance {
   }
 
   // Agy's reading: `collect.mjs --agy-limits`, falling back to the previous reading or snapshot.
-  async readAgy() {
+  async readAgy(allowNetwork) {
+    if (!allowNetwork) return null;
     try {
-      const r = await exec("node", [COLLECT(), "--agy-limits"], { timeout: LIMITS_TIMEOUT });
+      const r = await exec("node", [COLLECT(), "--agy-limits", "--agy-quota-network"], { timeout: LIMITS_TIMEOUT });
       const a = r.code === 0 ? JSON.parse(r.stdout)?.limits?.agy : undefined;
       if (a && typeof a === "object") {
         const w = a.week;
@@ -305,8 +311,11 @@ export default class Glance {
     const now = Date.now();
     this.syncDashboard(now);
     const enabled = agentsOn(shared);
-    if (this.enabled.join() !== enabled.join()) {
+    const allowAgyQuotaNetwork = agyQuotaNetwork();
+    if (this.enabled.join() !== enabled.join() || this.agyQuotaNetwork !== allowAgyQuotaNetwork) {
       this.enabled = enabled;
+      this.agyQuotaNetwork = allowAgyQuotaNetwork;
+      if (!allowAgyQuotaNetwork) this.agy = null;
       this.updateShown(now);
       const id = ++this.pollId;
       cx.spawn(async (cx) => {

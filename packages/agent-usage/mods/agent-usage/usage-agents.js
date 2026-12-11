@@ -23,10 +23,11 @@ export const AGENTS = [
   { id: "copilot", name: "Copilot", long: "GitHub Copilot CLI", icon: "icons/copilot.svg", tint: true, files: "~/.copilot/session-state",
     limit: "the quota in its user cache", window: "month", cost: "requests" },
   { id: "agy", name: "Agy", long: "Antigravity CLI", icon: "icons/antigravity.svg", files: "~/.gemini/antigravity-cli/brain",
-    limit: "weekly and 5-hour quotas from agy usage --json", window: "week", cost: "none" },
+    limit: "optional online weekly and 5-hour quotas", window: "week", cost: "none" },
 ];
 
 export const AGENT_IDS = AGENTS.map((a) => a.id);
+export const AGY_QUOTA_NETWORK = "agent-usage.agyQuotaNetwork";
 export const agentOf = (id) => AGENTS.find((a) => a.id === id) ?? null;
 export const agentName = (id) => agentOf(id)?.name ?? id;
 // The shared key of an agent's switch.

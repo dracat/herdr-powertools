@@ -32,6 +32,8 @@ function run(home, extra = [], envExtra = {}) {
 function makeFakeAgy(dir, payload) {
   const file = path.join(dir, 'fake-agy.mjs');
   put(file, `
+import fs from 'node:fs';
+if (process.env.HERDR_USAGE_AGY_MARKER) fs.writeFileSync(process.env.HERDR_USAGE_AGY_MARKER, 'called');
 if (process.argv[2] !== 'usage' || !process.argv.includes('--json')) process.exit(1);
 process.stdout.write(${JSON.stringify(JSON.stringify(payload))});
 `);
@@ -99,7 +101,15 @@ test('Agy: brain transcripts, sqlite metadata, history fallback, subagents and W
     },
   });
 
-  const doc = run(home, ['--no-devcontainers'], { HERDR_USAGE_AGY: fakeAgy });
+  const marker = path.join(home, 'agy-called');
+  const env = { HERDR_USAGE_AGY: fakeAgy, HERDR_USAGE_AGY_MARKER: marker };
+  const localOnly = run(home, ['--no-devcontainers'], env);
+  assert.ok(localOnly.rows.some((r) => r.agent === 'agy'));
+  assert.equal(localOnly.limits.agy, undefined);
+  assert.equal(fs.existsSync(marker), false);
+
+  const doc = run(home, ['--no-devcontainers', '--agy-quota-network'], env);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'called');
   const mainRow = doc.rows.find((r) => r.agent === 'agy' && r.project === '/work/agy-app' && !r.sub);
   assert.ok(mainRow);
   assert.equal(mainRow.model, 'gemini-4-neon-high');
@@ -133,15 +143,66 @@ test('Agy: brain transcripts, sqlite metadata, history fallback, subagents and W
   assert.equal(doc.limits.agy.fiveHour.resets, Date.parse('2026-11-24T15:00:00Z'));
 
   // --agy-limits updates limits.json samples without scanning transcripts.
-  const limOnly = run(home, ['--agy-limits', '--now', String(NOW + 60_000)], { HERDR_USAGE_AGY: fakeAgy });
+  fs.rmSync(marker);
+  const noNetworkPoll = run(home, ['--agy-limits'], env);
+  assert.equal(noNetworkPoll.limits.agy, null);
+  assert.equal(fs.existsSync(marker), false);
+
+  const limOnly = run(home, ['--agy-limits', '--agy-quota-network', '--now', String(NOW + 60_000)], env);
   assert.equal(limOnly.limits.agy.week.pct, 12.5);
   assert.equal(limOnly.limits.agy.week.samples.length, 2);
 
   // --no-agy hides agy from the answer without losing anything.
-  const offDoc = run(home, ['--no-devcontainers', '--no-agy'], { HERDR_USAGE_AGY: fakeAgy });
+  fs.rmSync(marker);
+  const offDoc = run(home, ['--no-devcontainers', '--no-agy', '--agy-quota-network'], env);
   assert.equal(offDoc.rows.filter((r) => r.agent === 'agy').length, 0);
   assert.equal(offDoc.limits.agy, undefined);
   assert.deepEqual(offDoc.off, ['agy']);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('Agy timeout escalates termination and still returns transcript-only results', {
+  skip: process.platform === 'win32',
+  timeout: 20_000,
+}, () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-agy-timeout-'));
+  const stuck = path.join(home, 'stuck-agy.mjs');
+  const id = 'timeout-session';
+  const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+  put(path.join(agyDir, 'history.jsonl'), jl({ conversationId: id, workspace: '/work/timeout-project', timestamp: NOW }));
+  put(path.join(agyDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), jl({
+    step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-11-24T10:00:00Z',
+    model: 'gemini-4-neon-high', input_tokens: 10, output_tokens: 5,
+  }));
+  put(stuck, `process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`);
+  const started = Date.now();
+  const doc = run(home, ['--no-devcontainers', '--agy-quota-network'], {
+    HERDR_USAGE_AGY: JSON.stringify([process.execPath, stuck]),
+  });
+  assert.ok(Date.now() - started < 18_000);
+  assert.ok(doc.rows.some((r) => r.agent === 'agy' && r.project === '/work/timeout-project'));
+  assert.equal(doc.limits.agy, undefined);
+});
+
+test('Windows: an agy.cmd path with spaces is launched through the command processor', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-agy-cmd-'));
+  const command = path.join(home, 'Agy CLI', 'agy.cmd');
+  const marker = path.join(home, 'agy-called');
+  put(command, [
+    '@echo off',
+    'if not "%1"=="usage" exit /b 31',
+    'if not "%2"=="--json" exit /b 32',
+    'echo called>"%HERDR_USAGE_AGY_MARKER%"',
+    'echo {"command":{"data":{"groups":[]}}}',
+  ].join('\r\n'));
+  const doc = run(home, ['--agy-limits', '--agy-quota-network'], {
+    HERDR_USAGE_AGY: JSON.stringify([command]),
+    HERDR_USAGE_AGY_MARKER: marker,
+  });
+  assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'called');
+  assert.equal(doc.limits.agy, null);
 });
 
 test('Agy in reduce.js and limits.js: models, weekly view, burning and widget rows', () => {

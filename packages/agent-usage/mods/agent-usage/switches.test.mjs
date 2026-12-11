@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { events, view } from "../../../../docs/tests/mod-view.mjs";
-import { AGENTS, AGENT_IDS, agentsOn } from "./usage-agents.js";
+import { AGENTS, AGENT_IDS, AGY_QUOTA_NETWORK, agentsOn } from "./usage-agents.js";
 import { HOUR_MS, WEEK_MS } from "./pace.js";
 import { byDanger, limitBlock, verdict, widgetRows } from "./limits.js";
 import * as rules from "./model-rules.js";
@@ -12,9 +12,10 @@ const dashboard = "agent-usage.limits";
 test("the widget applies switches on redraw and ignores a poll for the old selection", async () => {
   const { cx, settle } = events();
   const now = Date.now(), week = { at: now, pct: 0, resets: now + WEEK_MS };
-  const state = { [dashboard]: { at: now, claude: week, codex: { week }, copilot: { ...week, start: now - WEEK_MS }, agy: week } };
+  const state = { [dashboard]: { at: now, claude: week, codex: { week }, copilot: { ...week, start: now - WEEK_MS }, agy: week },
+    [AGY_QUOTA_NETWORK]: true };
   const shared = key => state[key];
-  const mod = view(source("glance.js"), { shared, checking: () => true, AGENTS, agentsOn, widgetRows,
+  const mod = view(source("glance.js"), { shared, checking: () => true, AGENTS, AGY_QUOTA_NETWORK, agentsOn, widgetRows,
     theme: () => ({}), layout: () => null });
   mod.init(cx, "side");
   mod.side = (_t, rows) => rows.map(r => r.agent);
@@ -40,12 +41,40 @@ test("the widget applies switches on redraw and ignores a poll for the old selec
   assert.deepEqual(polls, [AGENT_IDS, ["claude", "copilot", "agy"], AGENT_IDS]);
 });
 
+test("Agy quota polling is opt-in and its row disappears when disabled", async () => {
+  const now = Date.now(), week = { at: now, pct: 25, resets: now + WEEK_MS };
+  const state = new Map();
+  const calls = [];
+  const mod = view(source("glance.js"), {
+    AGENTS, AGY_QUOTA_NETWORK, agentsOn, widgetRows,
+    shared: key => state.get(key),
+    appHome: () => "/fixture",
+    exec: async (...args) => {
+      calls.push(args);
+      return { code: 0, stdout: JSON.stringify({ limits: { agy: { at: now, week } } }) };
+    },
+  });
+  assert.equal(await mod.readAgy(false), null);
+  assert.equal(calls.length, 0);
+
+  state.set(AGY_QUOTA_NETWORK, true);
+  mod.enabled = ["agy"];
+  mod.agy = await mod.readAgy(true);
+  assert.ok(calls[0][1].includes("--agy-quota-network"));
+  mod.updateShown(now);
+  assert.deepEqual(mod.shown.map(row => row.agent), ["agy"]);
+
+  state.set(AGY_QUOTA_NETWORK, false);
+  mod.updateShown(now);
+  assert.deepEqual(mod.shown, []);
+});
+
 test("the open panel discards a superseded collection and refreshes the latest switches once", async () => {
   const { cx, settle } = events();
   const state = {};
   const shared = k => state[k];
   let finish;
-  const mod = view(source("main.js"), { ...rules, HOUR_MS, AGENT_LIST: AGENTS, AGENT_IDS, agentsOn, shared,
+  const mod = view(source("main.js"), { ...rules, HOUR_MS, AGENT_LIST: AGENTS, AGENT_IDS, AGY_QUOTA_NETWORK, agentsOn, shared,
     appHome: () => "/fixture", machines: () => [], exec: () => new Promise(resolve => { finish = resolve; }) });
   const old = mod.collect(cx);
   state["agent-usage.claude"] = false;
@@ -67,7 +96,7 @@ test("the open panel discards a superseded collection and refreshes the latest s
 test("the panel retires a known quota on reset and shows the new week's zero", () => {
   let now = Date.now();
   const reset = now + 60_000;
-  const mod = view(source("main.js"), { HOUR_MS, AGENT_LIST: AGENTS, AGENT_IDS, WEEK_MS, byDanger, limitBlock, verdict,
+  const mod = view(source("main.js"), { HOUR_MS, AGENT_LIST: AGENTS, AGENT_IDS, AGY_QUOTA_NETWORK, WEEK_MS, byDanger, limitBlock, verdict,
     Date: class extends Date { static now() { return now; } } });
   mod.version = 1;
   mod.snap = { at: now, weeks: { codex: { pct: 54, end: reset } } };
@@ -87,7 +116,7 @@ test("an open panel retires each Copilot Free balance at its own reset", () => {
   const balance = resets => ({ pct: 25, remaining: 150, entitlement: 200, at: now,
     start: resets - 30 * 24 * HOUR_MS, resets });
   const free = { chat: balance(chatReset), completions: balance(completionsReset) };
-  const mod = view(source("main.js"), { HOUR_MS, WEEK_MS, AGENT_LIST: AGENTS, AGENT_IDS, byDanger, limitBlock, verdict,
+  const mod = view(source("main.js"), { HOUR_MS, WEEK_MS, AGENT_LIST: AGENTS, AGENT_IDS, AGY_QUOTA_NETWORK, byDanger, limitBlock, verdict,
     Date: class extends Date { static now() { return now; } } });
   mod.version = 1;
   mod.snap = { at: now, weeks: { copilot: { at: now, none: true, free } } };

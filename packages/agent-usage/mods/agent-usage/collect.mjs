@@ -2,7 +2,6 @@
 // machine, as one JSON document.
 //
 //   node collect.mjs [flags]
-//   node --input-type=module -e "$(cat collect.mjs)" -- [flags]
 //
 // Flags:
 //   --home <dir>    the home folder every source is read from (default: the user's)
@@ -17,7 +16,8 @@
 //   --pretty        indent the JSON
 //   --limits        only Claude's limits (the statusline's file and limits.json) and Copilot's
 //                   (its user cache): the sidebar widget's poll, which must cost no more than that
-//   --agy-limits    only Agy's limits (`agy usage --json` and limits.json): the sidebar's 5-min poll
+//   --agy-quota-network  allow `agy usage --json` to refresh quotas (may contact its backend)
+//   --agy-limits    only Agy's limits and limits.json: the sidebar's 5-min poll
 //
 // Environment:
 //   COPILOT_HOME        where Copilot CLI keeps its files (default <home>/.copilot), when --home
@@ -177,7 +177,7 @@ const ALL_AGENTS = [...AGENTS, 'agy'];
 // ---------------------------------------------------------------- arguments
 
 function parseArgs(argv) {
-  const o = { home: null, state: undefined, rg: true, now: null, pretty: false, help: false, limits: false, agyLimits: false, devcontainers: true, dockerTimeout: 3000, off: [] };
+  const o = { home: null, state: undefined, rg: true, now: null, pretty: false, help: false, limits: false, agyLimits: false, agyQuotaNetwork: false, devcontainers: true, dockerTimeout: 3000, off: [] };
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i];
     let inline = null;
@@ -199,6 +199,7 @@ function parseArgs(argv) {
     else if (a === '--pretty') o.pretty = true;
     else if (a === '--limits') o.limits = true;
     else if (a === '--agy-limits') o.agyLimits = true;
+    else if (a === '--agy-quota-network') o.agyQuotaNetwork = true;
     else if (a === '--help' || a === '-h') o.help = true;
     else throw new Error(`unknown flag ${argv[i]}`);
   }
@@ -2257,24 +2258,49 @@ function agyCommand(home, customHome) {
 function agyUsage(cmd) {
   return new Promise((resolve) => {
     let child;
-    try { child = spawn(cmd[0], [...cmd.slice(1), 'usage', '--json'], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    const args = [...cmd.slice(1), 'usage', '--json'];
+    try {
+      if (process.platform === 'win32' && /\.cmd$/i.test(cmd[0])) {
+        const command = `"${cmd[0]}" ${args.map((arg) => `"${arg}"`).join(' ')}`;
+        child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', `"${command}"`], {
+          stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: true,
+        });
+      } else child = spawn(cmd[0], args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    }
     catch { resolve(null); return; }
     const chunks = [];
     let n = 0;
-    const killer = setTimeout(() => { try { child.kill(); } catch {} resolve(null); }, AGY_USAGE_MS);
+    let timedOut = false;
+    let settled = false;
+    let killer, forceKiller;
+    const cleanup = () => { clearTimeout(killer); clearTimeout(forceKiller); };
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    killer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch {}
+      forceKiller = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, 1000);
+    }, AGY_USAGE_MS);
     child.stdout.on('data', (b) => { n += b.length; if (n < 4 << 20) chunks.push(b); });
-    child.on('error', () => { clearTimeout(killer); resolve(null); });
+    child.on('error', () => finish(null));
     child.on('close', (code) => {
-      clearTimeout(killer);
-      if (code !== 0) { resolve(null); return; }
+      if (timedOut || code !== 0) { finish(null); return; }
       const text = Buffer.concat(chunks).toString('utf8').trim();
-      try { resolve(JSON.parse(text)); }
+      try { finish(JSON.parse(text)); }
       catch {
         const lines = text.split('\n');
         for (let i = lines.length - 1; i >= 0; i--) {
-          try { const o = JSON.parse(lines[i]); if (o && typeof o === 'object') { resolve(o); return; } } catch {}
+          try { const o = JSON.parse(lines[i]); if (o && typeof o === 'object') { finish(o); return; } } catch {}
         }
-        resolve(null);
+        finish(null);
       }
     });
   });
@@ -2514,7 +2540,7 @@ function cmp(a, b) {
   return 0;
 }
 
-const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-agy] [--docker-timeout <ms>] [--pretty] [--limits] [--agy-limits]\n`;
+const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-agy] [--docker-timeout <ms>] [--pretty] [--limits] [--agy-limits] [--agy-quota-network]\n`;
 
 async function main(argv) {
   const t0 = Date.now();
@@ -2550,7 +2576,7 @@ async function main(argv) {
   }
 
   if (opt.agyLimits) {
-    const agyLim = on('agy') ? await agyLimits(home, now, customHome) : null;
+    const agyLim = on('agy') && opt.agyQuotaNetwork ? await agyLimits(home, now, customHome) : null;
     if (agyLim && stateDir) {
       try {
         fs.mkdirSync(stateDir, { recursive: true });
@@ -2569,7 +2595,7 @@ async function main(argv) {
   }
 
   const agyP = on('agy') ? collectAgy(home, now) : Promise.resolve({ rows: [], sessions: [], top: [], recent: [], punch: [], punchDays: 0, files: 0, bytes: 0 });
-  const agyLimP = on('agy') ? agyLimits(home, now, customHome) : Promise.resolve(null);
+  const agyLimP = on('agy') && opt.agyQuotaNetwork ? agyLimits(home, now, customHome) : Promise.resolve(null);
   const sources = findSources(home, !opt.home && process.env.COPILOT_HOME ? path.resolve(process.env.COPILOT_HOME) : path.join(home, '.copilot'), opt.off);
   const col = new Collector();
   const useRg = opt.rg && hasRg();

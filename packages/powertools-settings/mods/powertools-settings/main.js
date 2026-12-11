@@ -4,7 +4,7 @@ import { appHome, checking, closeOverlay, pickFolder, props, readTextFile, setti
 import * as apps from "./apps.js";
 import { button, caption, card, heading, icon, input, row, segmented, toggle } from "./ui.js";
 import { RULES, PRICES, SEEN, cleanRules, cleanPrices, ruleFor, priceFor, seen as seenList } from "./model-rules.js";
-import { AGENTS, agentKey, agentOn } from "./usage-agents.js";
+import { AGENTS, AGY_QUOTA_NETWORK, agentKey, agentOn } from "./usage-agents.js";
 
 const FILE = "external-apps.json";
 const EXTERNAL_EXTENSIONS = "file-explorer.externalExtensions";
@@ -301,6 +301,7 @@ export default class PowerToolsSettings extends View {
 
   usage(t) {
     const on = shared(COLLECT_DEVCONTAINERS) !== false;
+    const agyQuotaNetwork = shared(AGY_QUOTA_NETWORK) === true;
     const rules = cleanRules(shared(RULES));
     const prices = cleanPrices(shared(PRICES));
     const models = seenList(shared(SEEN));
@@ -373,6 +374,10 @@ export default class PowerToolsSettings extends View {
       .child(v_flex().w_full().child(heading(t, "Agents"))
         .child(card(t, agentRows))
         .child(caption(t, "The widget and open Usage panel follow these switches immediately. Turning an agent off skips its files on every machine and keeps its history for when you turn it back on.")))
+      .child(card(t, [row(t, "Allow online Agy quota reads",
+        "When enabled, Agent Usage runs agy usage --json to refresh Antigravity quotas. This may contact its backend on this computer and connected machines; off by default. Agy transcript collection is unaffected.",
+        toggle(t, "agy-quota-network", agyQuotaNetwork ? "Turn off online Agy quota reads" : "Allow online Agy quota reads", agyQuotaNetwork,
+          () => setShared(AGY_QUOTA_NETWORK, shared(AGY_QUOTA_NETWORK) !== true)))]))
       .child(card(t, [row(t, "Collect devcontainer usage",
         "Use Docker to find Claude Code and Codex sessions on this computer and connected machines. Changes apply on the next Agent Usage refresh.",
         toggle(t, "collect-devcontainers", on ? "Turn off devcontainer usage collection" : "Turn on devcontainer usage collection", on,
