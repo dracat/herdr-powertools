@@ -2104,7 +2104,7 @@ export default class Usage extends View {
     const matching = this.snap && (this.snap.agents ?? AGENT_IDS).join() === enabled.join();
     if (!matching && (this.snap || shared(DASHBOARD_LIMITS))) {
       const limits = shared(DASHBOARD_LIMITS) ?? {};
-      const rows = widgetRows(limits.claude, limits.codex, Date.now(), limits.copilot);
+      const rows = widgetRows(limits.claude, limits.codex, Date.now(), limits.copilot, agyQuotaNetwork() ? limits.agy : null);
       const list = v_flex().px(PAD).py(10);
       for (const row of rows) if (enabled.includes(row.agent)) {
         list.child(this.quotaRow(t, row.agent, row.reset ? row.words : `${row.pct}%`));

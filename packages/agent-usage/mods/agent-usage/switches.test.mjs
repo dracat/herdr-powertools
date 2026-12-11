@@ -130,3 +130,32 @@ test("an open panel retires each Copilot Free balance at its own reset", () => {
   assert.equal(mod.reading().rulers.length, 0);
   assert.deepEqual([...mod.reading().waiting], ["copilot"]);
 });
+
+test("the panel keeps Agy's cached reading during selection changes only when Agy quota polling is enabled", () => {
+  const { cx } = events();
+  const now = Date.now(), week = { at: now, pct: 37, resets: now + WEEK_MS };
+  const state = {
+    [dashboard]: { at: now, claude: week, agy: week },
+    "agent-usage.codex": false,
+    [AGY_QUOTA_NETWORK]: true,
+  };
+  const shared = k => state[k];
+  const el = () => new Proxy({}, { get: () => () => el() });
+  const drawn = [];
+  const mod = view(source("main.js"), {
+    ...rules, HOUR_MS, WEEK_MS, AGENT_LIST: AGENTS, AGENT_IDS, AGY_QUOTA_NETWORK, DASHBOARD_LIMITS: dashboard, agentsOn, shared, widgetRows,
+    props: () => ({}), theme: () => ({}), div: el, v_flex: el, h_flex: el,
+  });
+  mod.snap = { at: now, agents: AGENT_IDS, ranges: {} };
+  mod.followSettings = () => {};
+  mod.header = () => el();
+  mod.quotaRow = (_t, agent, words) => { drawn.push([agent, words]); return el(); };
+
+  mod.render(cx);
+  assert.deepEqual(drawn, [["claude", "37%"], ["agy", "37%"]]);
+
+  drawn.length = 0;
+  state[AGY_QUOTA_NETWORK] = false;
+  mod.render(cx);
+  assert.deepEqual(drawn, [["claude", "37%"]]);
+});
